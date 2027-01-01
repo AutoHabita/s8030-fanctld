@@ -64,7 +64,7 @@ enum Input {
     Ipmi(SensorInfo),
 }
 
-struct Live {
+pub struct Live {
     name: String,
     poll: Duration,
     due: Duration,
@@ -72,7 +72,7 @@ struct Live {
     state: Group,
 }
 
-fn setup(cfg: &Config, dev: &mut Device) -> Result<Vec<Live>, String> {
+pub fn setup(cfg: &Config, dev: &mut Device) -> Result<Vec<Live>, String> {
     let sdr = if cfg.groups.iter().any(|g| g.source == Source::Ipmi) {
         ipmi::scan_sensors(dev).map_err(|e| format!("sensor scan: {e}"))?
     } else {
@@ -119,6 +119,13 @@ fn read(input: &Input, dev: &mut Device) -> Result<f64, String> {
             Err(e) => Err(e.to_string()),
         },
     }
+}
+
+/// True if every CPU and DIMM sensor reads, and is below the mapping limit.
+pub fn temps_safe(groups: &[Live], dev: &mut Device) -> bool {
+    groups.iter().flat_map(|g| &g.inputs).all(|(_, input)| {
+        read(input, dev).is_ok_and(|t| t >= 1.0 && t < mapping::ABORT_C)
+    })
 }
 
 pub fn show_sensors(a: &Args) -> Result<(), String> {
@@ -194,9 +201,7 @@ fn find_fans(cfg: &Config, dry: bool, dev: &mut Device, groups: &[Live]) -> Resu
     let result = mapping::map_channels(dev, &sensors, &channels, &mut || {
         std::thread::sleep(Duration::from_secs(1));
         sys::notify("WATCHDOG=1");
-        groups.iter().flat_map(|g| &g.inputs).all(|(_, input)| {
-            read(input, &mut temps).is_ok_and(|t| t >= 1.0 && t < mapping::ABORT_C)
-        })
+        temps_safe(groups, &mut temps)
     });
     match result {
         Ok(o) if o.complete() => {

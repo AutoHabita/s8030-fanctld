@@ -75,7 +75,7 @@ After fan mapping:
 - The daemon drives all channels that the BMC accepts, also those where no fan responded.
 - If fan mapping is not complete at first start, all channels follow the curves.
 
-To map the fans again, stop the service and run `fanctld map`. This command checks only the CPU temperature.
+To map the fans again, stop the service and run `fanctld map`.
 
 ## How it operates
 

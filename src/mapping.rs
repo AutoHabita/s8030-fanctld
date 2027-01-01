@@ -2,7 +2,7 @@
 
 use crate::config::{Config, FanCfg};
 use crate::ipmi::{self, Device, SensorInfo, Transport};
-use crate::{sys, Args};
+use crate::{daemon, sys, Args};
 use std::path::Path;
 use std::time::Duration;
 
@@ -163,14 +163,16 @@ pub fn run(a: &Args) -> Result<(), String> {
     let (device, channels) = (cfg.device.clone(), a.channels.clone());
     std::panic::set_hook(Box::new(move |info| {
         eprintln!("{info}");
-        let _ = crate::daemon::force_full(&device, &channels);
+        let _ = daemon::force_full(&device, &channels);
     }));
-    let temp = sys::find_k10temp()?;
     let mut dev = Device::open(&cfg.device).map_err(|e| format!("{}: {e}", cfg.device))?;
+    let groups = daemon::setup(&cfg, &mut dev)?;
+    // A second handle, because `dev` is in use while the temperatures are read.
+    let mut temps = Device::open(&cfg.device).map_err(|e| format!("{}: {e}", cfg.device))?;
     let fans = fan_sensors(&mut dev)?;
     let outcome = map_channels(&mut dev, &fans, &a.channels, &mut || {
         std::thread::sleep(Duration::from_secs(1));
-        sys::read_millideg(&temp).is_some_and(|t| t > 0.0 && t < ABORT_C)
+        daemon::temps_safe(&groups, &mut temps)
     })?;
     if !outcome.complete() {
         return Err("fan mapping is not complete; the result was not saved".into());
