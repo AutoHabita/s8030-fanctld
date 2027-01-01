@@ -21,6 +21,35 @@ pub fn curve(points: &[(f64, u8)], t: f64) -> f64 {
     last.1 as f64
 }
 
+/// One fan change as `key=value` pairs, so that a script can read it. `temps`
+/// holds all sensors, and `trigger` is an index into it.
+pub fn log_line(
+    prev: Option<u8>,
+    duty: u8,
+    failsafe: bool,
+    trigger: usize,
+    temps: &[(&str, Option<f64>)],
+    fans: &[&str],
+) -> String {
+    let reason = match prev {
+        _ if failsafe => "failsafe",
+        None => "start",
+        Some(p) if duty > p => "rise",
+        Some(_) => "fall",
+    };
+    let value = |t: Option<f64>| t.map_or("none".into(), |t| format!("{t:.1}"));
+    let prev = prev.map_or("none".into(), |p| p.to_string());
+    let (name, temp) = temps[trigger];
+    let mut line = format!(
+        "fan duty={duty} prev={prev} reason={reason} trigger={name} trigger_c={}",
+        value(temp)
+    );
+    for (name, temp) in temps {
+        line += &format!(" {name}={}", value(*temp));
+    }
+    line + " fans=" + &fans.join(",")
+}
+
 #[derive(Default, Clone)]
 struct Sensor {
     last_good: Option<f64>,
@@ -94,6 +123,20 @@ impl Group {
 
     pub fn failed(&self) -> bool {
         self.sensors.iter().any(|s| s.failed)
+    }
+
+    /// The sensor that decides the demand: a failed one, else one that never
+    /// gave a reading, else the hottest.
+    pub fn trigger(&self) -> usize {
+        let find = |f: fn(&Sensor) -> bool| self.sensors.iter().position(f);
+        find(|s| s.failed).or_else(|| find(|s| s.last_good.is_none())).unwrap_or_else(|| {
+            let temps = self.sensors.iter().map(|s| s.last_good.unwrap_or(f64::MIN));
+            temps.enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).map_or(0, |m| m.0)
+        })
+    }
+
+    pub fn last_good(&self, i: usize) -> Option<f64> {
+        self.sensors[i].last_good
     }
 
     /// Duty that this group asks for. Call after `record`.
@@ -170,6 +213,31 @@ mod tests {
 
     const DIMM: &[(f64, u8)] = &[(45.0, 40), (55.0, 60), (65.0, 80), (70.0, 100)];
     const CPU: &[(f64, u8)] = &[(50.0, 40), (65.0, 60), (75.0, 80), (80.0, 100)];
+
+    #[test]
+    fn the_hottest_or_failed_sensor_is_the_trigger() {
+        let mut g = group(2);
+        g.record(0, Some(50.0));
+        assert_eq!(g.trigger(), 1, "never read");
+        g.record(1, Some(55.0));
+        assert_eq!(g.trigger(), 1, "hottest");
+        (0..3).for_each(|_| {
+            g.record(0, None);
+        });
+        assert_eq!(g.trigger(), 0, "failed");
+    }
+
+    #[test]
+    fn log_line_is_key_value_pairs() {
+        let temps = [("Tctl", Some(35.12)), ("P0_UMC2_CH_D0", Some(42.0)), ("X", None)];
+        assert_eq!(
+            log_line(Some(42), 43, false, 1, &temps, &["CPU_FAN", "SYS_FAN_1"]),
+            "fan duty=43 prev=42 reason=rise trigger=P0_UMC2_CH_D0 trigger_c=42.0 \
+             Tctl=35.1 P0_UMC2_CH_D0=42.0 X=none fans=CPU_FAN,SYS_FAN_1"
+        );
+        assert!(log_line(None, 40, false, 0, &temps, &[]).contains("prev=none reason=start"));
+        assert!(log_line(Some(40), 100, true, 2, &temps, &[]).contains("reason=failsafe trigger=X"));
+    }
 
     fn group(n: usize) -> Group {
         Group::new(DIMM.to_vec(), n, (1.0, 105.0), 3, 3.0)
