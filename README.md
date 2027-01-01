@@ -148,6 +148,10 @@ The tool has built-in default curves. `tune` improves them for your host:
 4. It searches for the lowest duty, in steps of 5%, that holds the targets: CPU 75 C, DIMM 60 C.
 5. It makes new curves and tests them under the same load. If they fail, it adds 5% and tests again, at most 3 times.
 6. It prints a before and after report.
+7. It stops the load and holds 100% until the temperatures are level.
+8. It writes the new curves to the config. The old file stays as `fanctld.toml.bak`.
+
+The daemon and `sensors` show a warning while a group still uses the default curve.
 
 A step can pass only when the temperatures are settled:
 
@@ -155,7 +159,7 @@ A step can pass only when the temperatures are settled:
 - The temperatures stay below the targets if that trend continues for 5 minutes.
 - A step that is still moving after 15 minutes does not pass.
 
-`tune` writes `tune-report.txt` and `tune-samples.csv` to `/var/lib/fanctld`. It does not change the config. Start it with this command, which stops the service and starts it again afterwards:
+`tune` writes `tune-report.txt` and `tune-samples.csv` to `/var/lib/fanctld`. If a test fails or there are memory errors, it does not change the config. Start it with this command, which stops the service and starts it again afterwards:
 
 ```sh
 systemd-run --unit=fanctld-tune -p Conflicts=fanctld.service -p After=fanctld.service \

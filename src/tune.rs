@@ -1,7 +1,7 @@
 //! Measure idle, measure the current curves under load, search for the lowest
 //! duty that holds the targets, then prove the new curves under the same load.
 
-use crate::config::{Config, Source};
+use crate::config::{self, Config, Source};
 use crate::control::{curve, Fan, Group, FULL};
 use crate::ipmi::{self, Device, SensorInfo};
 use crate::{daemon, mapping, stress, sys, Args};
@@ -425,17 +425,33 @@ pub fn run(a: &Args) -> Result<(), String> {
         }
         stress::with_load(&load, || tune(&mut rig, &idle, &old))
     });
-    let full = daemon::force_full(&cfg.device, &rig.channels);
-    let (text, memory_errors) = result?;
-    let text = text?;
+    let (tuned, memory_errors) = result.inspect_err(|_| {
+        let _ = daemon::force_full(&cfg.device, &rig.channels);
+    })?;
+    let (text, new) = tuned.inspect_err(|_| {
+        let _ = daemon::force_full(&cfg.device, &rig.channels);
+    })?;
     println!("{text}");
     let path = state.with_file_name("tune-report.txt");
     std::fs::write(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
-    println!("Saved to {} and {}. The config was not changed.", path.display(), samples.display());
+    println!("Saved to {} and {}.", path.display(), samples.display());
+
+    // The load is off now. Remove its heat before the new curves take over.
+    println!("cool down at 100% (no load, until the temperatures are level)");
+    let cooled = rig.step(Mode::Fixed(FULL), false);
+    let full = daemon::force_full(&cfg.device, &rig.channels);
+    cooled?;
+    full?;
     if memory_errors > 0 {
-        return Err(format!("{memory_errors} memory errors during the load"));
+        return Err(format!("{memory_errors} memory errors during the load; curves not applied"));
     }
-    full
+    let curves: Vec<_> = cfg.groups.iter().map(|g| g.name.clone()).zip(new).collect();
+    config::apply_curves(&a.config, &curves)?;
+    println!(
+        "New curves are in {} (old file: {}.bak). The service uses them from its next start.",
+        a.config, a.config
+    );
+    Ok(())
 }
 
 fn idle_baseline(rig: &mut Rig) -> Result<Measure, String> {
@@ -453,7 +469,10 @@ fn writeln_io(file: &mut std::fs::File, line: &str) -> Result<(), String> {
     file.write_all(format!("{line}\n").as_bytes()).map_err(|e| e.to_string())
 }
 
-fn tune(rig: &mut Rig, idle: &Measure, old: &[Vec<(f64, u8)>]) -> Result<String, String> {
+/// The report, and the curves that passed the test.
+type Tuned = (String, Vec<Vec<(f64, u8)>>);
+
+fn tune(rig: &mut Rig, idle: &Measure, old: &[Vec<(f64, u8)>]) -> Result<Tuned, String> {
     println!("[3/5] current curves under load");
     let before = rig.step(Mode::Curves(old), false)?;
 
@@ -488,7 +507,7 @@ fn tune(rig: &mut Rig, idle: &Measure, old: &[Vec<(f64, u8)>]) -> Result<String,
             if power > 0.15 {
                 text += "\nWARNING: the CPU load changed by more than 15%. Compare with care.\n";
             }
-            return Ok(text);
+            return Ok((text, new));
         }
         println!("the curves at {duty}% did not hold the targets (attempt {attempt} of 3)");
         duty = (duty + GRID).min(FULL);

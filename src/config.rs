@@ -96,6 +96,87 @@ struct State {
 }
 
 /// Read the fan list that fan mapping saved.
+impl GroupCfg {
+    /// True if nobody has tuned or edited the curve of this group.
+    pub fn uses_default_curve(&self) -> bool {
+        self.curve == default_curve(self.source)
+    }
+}
+
+/// Put new curves into the config text. Comments and other lines stay as they are.
+pub fn with_curves(text: &str, curves: &[(String, Vec<(f64, u8)>)]) -> Result<String, String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut block: Vec<&str> = Vec::new();
+    // Rewrite one table: the lines from one header to the next.
+    let flush = |block: &mut Vec<&str>, out: &mut Vec<String>| {
+        let name = block
+            .first()
+            .filter(|h| h.trim() == "[[group]]")
+            .and_then(|_| {
+                block.iter().find_map(|l| {
+                    let (key, value) = l.split_once('=')?;
+                    (key.trim() == "name").then(|| value.split('"').nth(1))?
+                })
+            });
+        let curve = name.and_then(|n| curves.iter().find(|c| c.0 == n)).map(|c| &c.1);
+        let Some(curve) = curve else {
+            out.extend(block.drain(..).map(String::from));
+            return;
+        };
+        let points: Vec<String> = curve.iter().map(|p| format!("[{}, {}]", p.0, p.1)).collect();
+        let new = format!("curve = [{}]", points.join(", "));
+        let (mut depth, mut inside, mut done) = (0i32, false, false);
+        for line in block.drain(..) {
+            let starts = !done && line.split_once('=').is_some_and(|(k, _)| k.trim() == "curve");
+            if starts {
+                inside = true;
+                done = true;
+                out.push(new.clone());
+            }
+            if inside {
+                // An array can continue on more lines. Skip to its last bracket.
+                let code = line.split('#').next().unwrap_or("");
+                depth += code.matches('[').count() as i32 - code.matches(']').count() as i32;
+                inside = depth > 0;
+            } else {
+                out.push(line.to_string());
+            }
+        }
+        if !done {
+            let end = out.iter().rposition(|l| !l.trim().is_empty() && !l.starts_with('#'));
+            out.insert(end.map_or(out.len(), |i| i + 1), new);
+        }
+    };
+    for line in text.lines() {
+        let header = line.starts_with("[[") || (line.starts_with('[') && line.trim_end().ends_with(']'));
+        if header && !block.is_empty() {
+            flush(&mut block, &mut out);
+        }
+        block.push(line);
+    }
+    flush(&mut block, &mut out);
+    let new = out.join("\n") + "\n";
+    // Never write a file that does not load, or that lost a curve.
+    let parsed = Config::parse(&new)?;
+    for (name, curve) in curves {
+        if !parsed.groups.iter().any(|g| &g.name == name && &g.curve == curve) {
+            return Err(format!("could not put the curve of group {name} into the config"));
+        }
+    }
+    Ok(new)
+}
+
+/// Replace the config file. The old one stays as PATH.bak.
+pub fn apply_curves(path: &str, curves: &[(String, Vec<(f64, u8)>)]) -> Result<(), String> {
+    let fail = |e: std::io::Error| format!("{path}: {e}");
+    let text = std::fs::read_to_string(path).map_err(fail)?;
+    let new = with_curves(&text, curves)?;
+    std::fs::write(format!("{path}.bak"), &text).map_err(fail)?;
+    let tmp = format!("{path}.tmp");
+    std::fs::write(&tmp, new).map_err(fail)?;
+    std::fs::rename(&tmp, path).map_err(fail)
+}
+
 pub fn load_fans(path: &str) -> Option<Vec<FanCfg>> {
     let state: State = toml::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     Some(state.fan).filter(|f| !f.is_empty())
@@ -182,6 +263,35 @@ mod tests {
         let c = Config::parse(SHIPPED).unwrap();
         assert_eq!(c.groups.len(), 2);
         assert!(c.fans.is_empty(), "the shipped config maps its own fans");
+    }
+
+    #[test]
+    fn new_curves_replace_the_defaults_and_keep_comments() {
+        let curves = vec![
+            ("cpu".to_string(), vec![(40.0, 35), (57.0, 55), (80.0, 100)]),
+            ("dimm".to_string(), vec![(40.0, 35), (58.0, 55), (70.0, 100)]),
+        ];
+        assert!(Config::parse(SHIPPED).unwrap().groups.iter().all(|g| g.uses_default_curve()));
+        let new = with_curves(SHIPPED, &curves).unwrap();
+        let c = Config::parse(&new).unwrap();
+        assert!(c.groups.iter().all(|g| !g.uses_default_curve()));
+        assert_eq!(c.groups[1].curve, curves[1].1);
+        assert_eq!(new.lines().count(), SHIPPED.lines().count());
+        assert!(new.contains("# fanctld configuration"));
+    }
+
+    #[test]
+    fn curves_on_more_lines_or_not_present_are_handled() {
+        let curves = vec![("dimm".to_string(), vec![(40.0, 35), (70.0, 100)])];
+        let long = SHIPPED.replace(
+            "curve = [[45, 40], [55, 60], [65, 80], [70, 100]]",
+            "curve = [\n  [45, 40], # low\n  [70, 100],\n]",
+        );
+        assert!(!with_curves(&long, &curves).unwrap().contains("# low"));
+        let none = SHIPPED.replace("curve = [[45, 40], [55, 60], [65, 80], [70, 100]]\n", "");
+        assert!(with_curves(&none, &curves).is_ok());
+        let unknown = vec![("gpu".to_string(), vec![(40.0, 35)])];
+        assert!(with_curves(SHIPPED, &unknown).is_err());
     }
 
     #[test]
