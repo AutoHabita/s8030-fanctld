@@ -214,9 +214,10 @@ pub fn scan_sensors(t: &mut dyn Transport) -> io::Result<Vec<SensorInfo>> {
             attempt += 1;
             match read_record(t, STORAGE, id, CHUNK) {
                 Ok(v) => break v,
-                // The reservation can be cancelled by another client. Try again.
-                Err(e) if attempt >= 5 => return Err(e),
-                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                // Another client that reads the repository cancels our reservation
+                // (code 0xc5). Wait longer each time, so that it can finish.
+                Err(e) if attempt >= 20 => return Err(e),
+                Err(_) => std::thread::sleep(Duration::from_millis(50 * attempt)),
             }
         };
         found.extend(parse_sdr(&record));
@@ -294,6 +295,30 @@ mod tests {
         assert_eq!(s.read(&mut Reply(vec![0, 0xe0])).unwrap(), None);
         assert_eq!(s.read(&mut Reply(vec![40, 0x00])).unwrap(), None);
         assert_eq!(s.read(&mut Reply(vec![])).unwrap(), None);
+    }
+
+    /// Cancels the reservation a number of times, as a second client does.
+    struct Contended(u32);
+    impl Transport for Contended {
+        fn raw(&mut self, _: u8, _: u8, cmd: u8, d: &[u8]) -> io::Result<(u8, Vec<u8>)> {
+            if cmd == 0x22 {
+                return Ok((0, vec![1, 0]));
+            }
+            if self.0 > 0 {
+                self.0 -= 1;
+                return Ok((0xc5, vec![]));
+            }
+            let mut r = record("X", 1, 0);
+            r[4] = (r.len() - 5) as u8;
+            let (at, n) = (d[4] as usize, d[5] as usize);
+            Ok((0, [&[0xff, 0xff], &r[at..at + n]].concat()))
+        }
+    }
+
+    #[test]
+    fn scan_survives_cancelled_reservations() {
+        let found = scan_sensors(&mut Contended(8)).unwrap();
+        assert_eq!(found[0].name, "X");
     }
 
     #[test]

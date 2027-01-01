@@ -1,10 +1,20 @@
 # s8030-fanctld
 
-`fanctld` is a fan control daemon for the Tyan S8030GM2NE board with an AMD EPYC CPU, on Proxmox VE.
+`fanctld` is a fan control daemon for the Tyan S8030GM2NE board with an AMD EPYC CPU, on Linux.
+
+## Requirements
+
+- A Tyan S8030GM2NE board. The command that sets the fan duty is specific to Tyan. Other Tyan boards may accept it, but no one has tested them.
+- Linux with `/dev/ipmi0` and the `k10temp` driver (AMD CPUs).
+- `root` access.
+- systemd, if you use the supplied service unit.
+- DIMMs in slots C0, D0, G0 and H0. For other slots, change `sensors` in `fanctld.toml`.
+
+The only tested system is Proxmox VE 9.3.1. Other Linux distributions with these items should work.
 
 ## The problem
 
-The fans stay at a fixed low speed when the host is under load. The BMC does not increase them enough to cool the DIMMs.
+The fans stay at a fixed low speed when the host is under load. The BMC does not increase their speed.
 
 At idle, the sensors showed these speeds:
 
@@ -25,17 +35,23 @@ The 114 C readings are probably sensor errors, not real temperatures:
 - A DIMM cannot cool by more than 50 C in 2 s.
 - The two DIMMs show the same value.
 
-The cause of these readings is not known. The readings 2 s later (55 C and 61 C) are much higher than the idle temperature of approximately 40 C. Thus better cooling under load is still necessary.
+The cause of these readings is not known. The readings 2 s later (55 C and 61 C) are higher than the idle temperature of approximately 40 C. This suggests that the DIMMs were warm, but these readings are not confirmed.
 
 `fanctld` treats a DIMM reading above 105 C as a failed read. One such reading does not change the fan speed. 3 in sequence set all fans to 100%.
 
 ## Status
 
-- The unit tests pass.
-- The `sensors` and `run --dry-run` commands operate correctly on the target host.
-- `calibrate` operated correctly on the target host.
-- The automatic calibration at first start has passed tests with a simulated BMC only.
-- The daemon has not controlled real fans yet, and the service is not installed.
+The service is installed and enabled on the target host. These items operated correctly there:
+
+- The automatic calibration at first start.
+- Fan control at idle, at 40% duty.
+- A service stop and a `SIGKILL`. Each one set the fans to 100%.
+
+No one has tested these items on the host:
+
+- Fan speed increases under load.
+- A watchdog timeout.
+- A host restart.
 
 ## Fan channels
 
