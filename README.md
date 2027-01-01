@@ -33,10 +33,34 @@ The cause of these readings is not known. The readings 2 s later (55 C and 61 C)
 
 - The unit tests pass.
 - The `sensors` and `run --dry-run` commands operate correctly on the target host.
-- No one has run `calibrate` yet. Only PWM channel 0 is probably correct (`CPU_FAN`). Channels 1 to 4 in `fanctld.toml` are guesses.
+- `calibrate` operated correctly on the target host.
+- The automatic calibration at first start has passed tests with a simulated BMC only.
 - The daemon has not controlled real fans yet, and the service is not installed.
 
-Run `calibrate` and correct `fanctld.toml` before you install the service.
+## Fan channels
+
+Calibration on the target board gave this result:
+
+| PWM channel | Fan |
+|---|---|
+| 0 | `CPU_FAN` |
+| 1 | no fan responded |
+| 2 | `SYS_FAN_1` |
+| 3 | `SYS_FAN_2` |
+| 4 | `SYS_FAN_3` |
+| 5 | `SYS_FAN_4` |
+| 6, 7 | no fan responded |
+
+## Calibration
+
+If the config has no `[[fan]]` entries and there is no saved result, the daemon calibrates at first start. This takes approximately 160 s.
+
+- The daemon saves the result to `/var/lib/fanctld/fans.toml`.
+- It drives all channels that the BMC accepts, also those where no fan responded.
+- Calibration stops if a CPU or DIMM temperature is 70 C or more, or cannot be read, 3 times in sequence.
+- If calibration is not complete, all channels follow the curves and nothing is saved.
+
+To calibrate again, stop the service and run `fanctld calibrate`.
 
 ## How it operates
 
@@ -71,13 +95,13 @@ The result is one static binary.
 ```sh
 fanctld sensors              # read the sensors and fans, change nothing
 fanctld run --dry-run        # show the duties, write nothing
-fanctld calibrate            # find the fans on each PWM channel
+fanctld calibrate            # find the fans on each PWM channel and save them
 fanctld max                  # set all fans to 100%
 ```
 
 Each command accepts `--config PATH`. The default is `/etc/fanctld.toml`.
 
-`calibrate` changes the fan speeds. Each tested channel stays at 100% after the test.
+`calibrate` changes the fan speeds and does not ask for confirmation. Each tested channel stays at 100% after the test.
 
 ## Install
 

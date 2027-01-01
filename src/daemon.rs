@@ -1,12 +1,11 @@
-use crate::config::{Config, Source};
+use crate::calibrate::{self, ALL_CHANNELS};
+use crate::config::{self, Config, FanCfg, Source};
 use crate::control::{Event, Fan, Group, FULL};
 use crate::ipmi::{self, Device, SensorInfo};
 use crate::{sys, Args};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// Used by `max` if the config cannot be read.
-const FALLBACK_CHANNELS: std::ops::Range<u8> = 0..8;
 const MAX_WRITE_FAILURES: u32 = 5;
 
 /// Best effort: set every channel to full speed on a new file handle.
@@ -25,16 +24,36 @@ pub fn force_full(device: &str, channels: &[u8]) -> Result<(), String> {
     }
 }
 
+/// Fans from the config, or else from the saved calibration.
+fn known_fans(cfg: &Config) -> Option<Vec<FanCfg>> {
+    if cfg.fans.is_empty() {
+        config::load_fans(&cfg.state_file)
+    } else {
+        Some(cfg.fans.clone())
+    }
+}
+
+/// Channels to set to 100%. All of them if the fans are not known.
+fn safe_channels(cfg: &Config) -> Vec<u8> {
+    match known_fans(cfg) {
+        Some(f) => f.iter().map(|f| f.channel).collect(),
+        None => ALL_CHANNELS.collect(),
+    }
+}
+
 pub fn max(a: &Args) -> Result<(), String> {
     match Config::load(&a.config) {
-        Ok(c) => {
-            let channels: Vec<u8> = c.fans.iter().map(|f| f.channel).collect();
-            force_full(&c.device, &channels)
-        }
+        Ok(c) => match known_fans(&c) {
+            Some(_) => force_full(&c.device, &safe_channels(&c)),
+            None => {
+                // Channels with no header can reject the command. That is not an error here.
+                let _ = force_full(&c.device, &safe_channels(&c));
+                Ok(())
+            }
+        },
         Err(e) => {
-            eprintln!("fanctld: {e}; using channels {FALLBACK_CHANNELS:?}");
-            // Channels with no header can reject the command. That is not an error here.
-            let _ = force_full("/dev/ipmi0", &FALLBACK_CHANNELS.collect::<Vec<_>>());
+            eprintln!("fanctld: {e}; using channels {ALL_CHANNELS:?}");
+            let _ = force_full("/dev/ipmi0", &ALL_CHANNELS.collect::<Vec<_>>());
             Ok(())
         }
     }
@@ -126,11 +145,11 @@ pub fn show_sensors(a: &Args) -> Result<(), String> {
 pub fn run(a: &Args) -> Result<(), String> {
     let cfg = Config::load(&a.config)?;
     let dry = a.dry_run;
-    let channels: Vec<u8> = cfg.fans.iter().map(|f| f.channel).collect();
     sys::catch_signals();
     let _lock = if dry { None } else { Some(sys::lock().map_err(|e| e.to_string())?) };
     if !dry {
-        let (device, ch) = (cfg.device.clone(), channels.clone());
+        // Before calibration the channels are not known, so use all of them.
+        let (device, ch) = (cfg.device.clone(), safe_channels(&cfg));
         let default = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             default(info);
@@ -140,7 +159,7 @@ pub fn run(a: &Args) -> Result<(), String> {
     let result = control_loop(&cfg, dry);
     if !dry {
         // Reached on a signal and on every error.
-        match force_full(&cfg.device, &channels) {
+        match force_full(&cfg.device, &safe_channels(&cfg)) {
             Ok(()) => eprintln!("exit: all fans set to 100%"),
             Err(e) => eprintln!("exit: {e}"),
         }
@@ -148,15 +167,68 @@ pub fn run(a: &Args) -> Result<(), String> {
     result
 }
 
+fn unnamed(channels: Vec<u8>) -> Vec<FanCfg> {
+    let channels = channels.into_iter().map(|c| (c, Vec::new())).collect();
+    calibrate::Outcome { channels, silent_fans: Vec::new() }.fans()
+}
+
+/// Every channel that the BMC accepts. A rejected channel would cause write failures.
+fn usable_channels(dev: &mut Device) -> Vec<FanCfg> {
+    let ok: Vec<u8> = ALL_CHANNELS.filter(|&c| ipmi::set_duty(dev, c, FULL).is_ok()).collect();
+    unnamed(if ok.is_empty() { ALL_CHANNELS.collect() } else { ok })
+}
+
+/// First start: calibrate, and save the result if it is complete.
+/// If calibration fails, every channel follows the curves.
+fn find_fans(cfg: &Config, dry: bool, dev: &mut Device, groups: &[Live]) -> Result<Vec<FanCfg>, String> {
+    if dry {
+        println!("dry-run: no saved fan list; the daemon would calibrate now");
+        return Ok(unnamed(ALL_CHANNELS.collect()));
+    }
+    println!("no saved fan list; calibrating");
+    // Calibration is longer than the start timeout.
+    sys::notify("READY=1");
+    let sensors = calibrate::fan_sensors(dev)?;
+    let mut temps = Device::open(&cfg.device).map_err(|e| format!("{}: {e}", cfg.device))?;
+    let channels: Vec<u8> = ALL_CHANNELS.collect();
+    let result = calibrate::calibrate(dev, &sensors, &channels, &mut || {
+        std::thread::sleep(Duration::from_secs(1));
+        sys::notify("WATCHDOG=1");
+        groups.iter().flat_map(|g| &g.inputs).all(|(_, input)| {
+            read(input, &mut temps).is_ok_and(|t| t >= 1.0 && t < calibrate::ABORT_C)
+        })
+    });
+    match result {
+        Ok(o) if o.complete() => {
+            let fans = o.fans();
+            if let Err(e) = calibrate::save(&cfg.state_file, &fans) {
+                eprintln!("cannot save the calibration: {e}");
+            }
+            Ok(fans)
+        }
+        Ok(_) => {
+            eprintln!("calibration is not complete; all channels follow the curves");
+            Ok(usable_channels(dev))
+        }
+        Err(e) => {
+            eprintln!("calibration failed: {e}; all channels follow the curves");
+            Ok(usable_channels(dev))
+        }
+    }
+}
+
 fn control_loop(cfg: &Config, dry: bool) -> Result<(), String> {
     let mut dev = Device::open(&cfg.device).map_err(|e| format!("{}: {e}", cfg.device))?;
     let mut groups = setup(cfg, &mut dev)?;
-    let mut fans: Vec<Fan> = cfg.fans.iter().map(|_| Fan::new(cfg.min_duty)).collect();
+    let fan_cfg = match known_fans(cfg) {
+        Some(f) => f,
+        None => find_fans(cfg, dry, &mut dev, &groups)?,
+    };
+    let mut fans: Vec<Fan> = fan_cfg.iter().map(|_| Fan::new(cfg.min_duty)).collect();
     let mut demand: Vec<f64> = vec![FULL as f64; groups.len()];
     let reassert = Duration::from_secs(cfg.reassert_secs);
     let start = Instant::now();
     let mut write_failures = 0;
-    let mut ready = false;
 
     while !sys::stopping() {
         let now = start.elapsed();
@@ -187,7 +259,7 @@ fn control_loop(cfg: &Config, dry: bool) -> Result<(), String> {
         // A failed sensor in any group sends every fan to full speed.
         let failsafe = groups.iter().any(|g| g.state.failed());
         let now = start.elapsed();
-        for (fan, f) in fans.iter_mut().zip(&cfg.fans) {
+        for (fan, f) in fans.iter_mut().zip(&fan_cfg) {
             let target = groups
                 .iter()
                 .zip(&demand)
@@ -225,10 +297,7 @@ fn control_loop(cfg: &Config, dry: bool) -> Result<(), String> {
             }
         }
 
-        if !ready {
-            sys::notify("READY=1");
-            ready = true;
-        }
+        sys::notify("READY=1"); // systemd ignores repeats
         sys::notify("WATCHDOG=1");
 
         let next = groups.iter().map(|g| g.due).min().unwrap_or_default();

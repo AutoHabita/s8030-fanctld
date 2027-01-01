@@ -17,6 +17,7 @@ ProtectHome=yes
 PrivateTmp=yes
 NoNewPrivileges=yes
 ReadWritePaths=/run
+StateDirectory=fanctld
 
 [Install]
 WantedBy=multi-user.target

@@ -18,9 +18,13 @@ pub struct Config {
     pub reassert_secs: u64,
     #[serde(default = "d_failures")]
     pub max_failures: u32,
+    /// Where calibration saves the fan list.
+    #[serde(default = "d_state")]
+    pub state_file: String,
     #[serde(rename = "group")]
     pub groups: Vec<GroupCfg>,
-    #[serde(rename = "fan")]
+    /// Empty means that calibration finds the fans.
+    #[serde(rename = "fan", default)]
     pub fans: Vec<FanCfg>,
 }
 
@@ -45,7 +49,7 @@ pub struct GroupCfg {
     pub curve: Vec<(f64, u8)>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct FanCfg {
     pub name: String,
@@ -57,6 +61,9 @@ pub struct FanCfg {
 
 fn d_device() -> String {
     "/dev/ipmi0".into()
+}
+fn d_state() -> String {
+    "/var/lib/fanctld/fans.toml".into()
 }
 fn d_floor() -> u8 {
     FLOOR
@@ -72,6 +79,18 @@ fn d_reassert() -> u64 {
 }
 fn d_failures() -> u32 {
     3
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct State {
+    fan: Vec<FanCfg>,
+}
+
+/// Read the fan list that calibration saved.
+pub fn load_fans(path: &str) -> Option<Vec<FanCfg>> {
+    let state: State = toml::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    Some(state.fan).filter(|f| !f.is_empty())
 }
 
 impl Config {
@@ -103,8 +122,8 @@ impl Config {
         if !(1..=10).contains(&self.max_failures) {
             return fail("max_failures must be 1 to 10".into());
         }
-        if self.groups.is_empty() || self.fans.is_empty() {
-            return fail("add at least one [[group]] and one [[fan]]".into());
+        if self.groups.is_empty() {
+            return fail("add at least one [[group]]".into());
         }
         for g in &self.groups {
             let n = &g.name;
@@ -133,7 +152,7 @@ impl Config {
             }
         }
         // A group that drives no fan would be a silent loss of cooling.
-        for g in &self.groups {
+        for g in self.groups.iter().filter(|_| !self.fans.is_empty()) {
             if !self.fans.iter().any(|f| f.groups.is_empty() || f.groups.contains(&g.name)) {
                 return fail(format!("group {} drives no fan", g.name));
             }
@@ -151,7 +170,7 @@ mod tests {
     fn shipped_config_is_valid() {
         let c = Config::parse(SHIPPED).unwrap();
         assert_eq!(c.groups.len(), 2);
-        assert!(c.fans.iter().any(|f| f.channel == 0));
+        assert!(c.fans.is_empty(), "the shipped config calibrates itself");
     }
 
     #[test]

@@ -251,6 +251,11 @@ fn read_record(t: &mut dyn Transport, netfn: u8, id: u16, chunk: usize) -> io::R
 }
 
 #[cfg(test)]
+pub fn test_sensor(name: &str, number: u8, m: i32) -> SensorInfo {
+    SensorInfo { name: name.into(), number, lun: 0, format: 0, linear: 0, m, b: 0, r_exp: 0, b_exp: 0 }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
