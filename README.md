@@ -21,7 +21,7 @@ The BIOS has no temperature-based fan curve. The fans stay at a fixed low speed,
 Keep the host cool and quiet. There are two steps:
 
 1. **Fan mapping.** Find which PWM channel drives which fan. The tool does this automatically.
-2. **Curve tuning.** Find the lowest duty that holds the temperatures under a real load. This step is not done yet. The curves in `fanctld.toml` are starting values.
+2. **Curve tuning.** Find the lowest duty that holds the temperatures under a real load. Automatic tuning is under development. The curves in `fanctld.toml` are starting values.
 
 ## Fan channels
 
@@ -131,7 +131,6 @@ fanctld sensors              # read the sensors and fans, change nothing
 fanctld run --dry-run        # show the duties, write nothing
 fanctld map                  # find the fans on each PWM channel and save them
 fanctld stress               # load the host for tests
-fanctld tune --mem 32        # measure the curves under load, propose new ones
 fanctld max                  # set all fans to 100%
 ```
 
@@ -156,36 +155,7 @@ fanctld stress --cpu 0 --disk /dev/nvme0n1         # disk reads only
 
 ## Curve tuning
 
-The tool has built-in default curves. `tune` improves them for your host:
-
-1. It holds 100% with no load until the temperatures are level. This removes old heat.
-2. It holds 35% with no load until the temperatures are level. This gives the idle temperatures.
-3. It measures the current curves under load.
-4. It searches for the lowest duty, in steps of 5%, that holds the targets: CPU 75 C, DIMM 60 C.
-5. It makes new curves and tests them under the same load. If they fail, it adds 5% and tests again, at most 3 times.
-6. It prints a before and after report.
-7. It stops the load and holds 100% until the host is as cool as at the start.
-8. It writes the new curves to the config. The old file stays as `fanctld.toml.bak`.
-
-The daemon and `sensors` show a warning while a group still uses the default curve.
-
-To save time, `tune` fits the heating curve and forecasts the final temperature:
-
-- A step can end when the temperatures are level, or when the forecast stays within 1 C for 1 minute.
-- A forecast decides only if it is 1 C or more below the target, or more than 1 C above it.
-- A search step ends early if it clearly cannot pass.
-- The test of the new curves uses no forecast. It waits for level temperatures.
-- A step that reaches 15 minutes without either does not pass.
-
-`tune` writes `tune-report.txt` and `tune-samples.csv` to `/var/lib/fanctld`. If a test fails or there are memory errors, it does not change the config. Start it with this command, which stops the service and starts it again afterwards:
-
-```sh
-systemd-run --unit=fanctld-tune -p Conflicts=fanctld.service -p After=fanctld.service \
-  -p ExecStopPost="/usr/local/sbin/fanctld max" \
-  -p ExecStopPost="/bin/systemctl --no-block start fanctld" \
-  /usr/local/sbin/fanctld tune --mem 32
-journalctl -fu fanctld-tune
-```
+Automatic curve tuning is under development. To change a curve, edit `/etc/fanctld.toml` and restart the service.
 
 ## Install
 

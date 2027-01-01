@@ -148,26 +148,8 @@ pub fn summary(groups: &[Live], dev: &mut Device) -> String {
     groups.iter().map(|g| part(g, dev)).collect::<Vec<_>>().join("  ")
 }
 
-/// The hottest reading of a group. `None` if a sensor has no valid reading.
-pub fn hottest(group: &Live, dev: &mut Device, max_valid: f64) -> Option<f64> {
-    group.inputs.iter().try_fold(f64::MIN, |hot, (_, input)| {
-        let t = read(input, dev).ok().filter(|t| *t >= 1.0 && *t <= max_valid)?;
-        Some(hot.max(t))
-    })
-}
-
-fn warn_default_curves(cfg: &Config) {
-    for g in cfg.groups.iter().filter(|g| g.uses_default_curve()) {
-        eprintln!(
-            "WARNING: group {} still uses the default curve. Run \"fanctld tune\" to fit it to this host.",
-            g.name
-        );
-    }
-}
-
 pub fn show_sensors(a: &Args) -> Result<(), String> {
     let cfg = Config::load(&a.config)?;
-    warn_default_curves(&cfg);
     let mut dev = Device::open(&cfg.device).map_err(|e| format!("{}: {e}", cfg.device))?;
     for g in setup(&cfg, &mut dev)? {
         for (name, input) in &g.inputs {
@@ -190,7 +172,6 @@ pub fn show_sensors(a: &Args) -> Result<(), String> {
 pub fn run(a: &Args) -> Result<(), String> {
     let cfg = Config::load(&a.config)?;
     let dry = a.dry_run;
-    warn_default_curves(&cfg);
     sys::catch_signals();
     let _lock = if dry { None } else { Some(sys::lock().map_err(|e| e.to_string())?) };
     if !dry {
