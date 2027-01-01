@@ -5,6 +5,7 @@ mod ipmi;
 mod mapping;
 mod stress;
 mod sys;
+mod tune;
 
 const USAGE: &str = "usage: fanctld <command> [--config PATH]
   run [--dry-run]            control the fans
@@ -13,6 +14,8 @@ const USAGE: &str = "usage: fanctld <command> [--config PATH]
                              find the fans on each PWM channel and save them
   stress [--cpu N] [--mem GIB] [--disk PATH] [--secs N]
                              load the host; stops if it gets too hot
+  tune [--mem GIB] [--cpu N] [--disk PATH] [--dry-run]
+                             measure the curves under load and propose new ones
   max                        set all fans to 100%";
 
 pub struct Args {
@@ -34,7 +37,7 @@ fn parse_args() -> Result<(String, Args), String> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--config" => a.config = it.next().ok_or("--config needs a path")?,
-            "--dry-run" if cmd == "run" || cmd == "map" => a.dry_run = true,
+            "--dry-run" if cmd == "run" || cmd == "map" || cmd == "tune" => a.dry_run = true,
             "--channels" if cmd == "map" => {
                 let list = it.next().ok_or("--channels needs a list")?;
                 a.channels = list
@@ -42,7 +45,7 @@ fn parse_args() -> Result<(String, Args), String> {
                     .map(|c| c.parse().map_err(|_| format!("bad channel: {c}")))
                     .collect::<Result<_, _>>()?;
             }
-            "--cpu" | "--mem" | "--disk" | "--secs" if cmd == "stress" => {
+            "--cpu" | "--mem" | "--disk" | "--secs" if cmd == "stress" || cmd == "tune" => {
                 let v = it.next().ok_or_else(|| format!("{arg} needs a value"))?;
                 let number = || match v.parse::<u64>() {
                     Ok(n) if n <= 100_000 => Ok(n),
@@ -67,6 +70,7 @@ fn main() {
         "sensors" => daemon::show_sensors(&a),
         "map" => mapping::run(&a),
         "stress" => stress::run(&a),
+        "tune" => tune::run(&a),
         "max" => daemon::max(&a),
         _ => Err(USAGE.into()),
     });

@@ -34,7 +34,7 @@ fn known_fans(cfg: &Config) -> Option<Vec<FanCfg>> {
 }
 
 /// Channels to set to 100%. All of them if the fans are not known.
-fn safe_channels(cfg: &Config) -> Vec<u8> {
+pub fn safe_channels(cfg: &Config) -> Vec<u8> {
     match known_fans(cfg) {
         Some(f) => f.iter().map(|f| f.channel).collect(),
         None => ALL_CHANNELS.collect(),
@@ -65,7 +65,7 @@ enum Input {
 }
 
 pub struct Live {
-    name: String,
+    pub name: String,
     poll: Duration,
     due: Duration,
     inputs: Vec<(String, Input)>,
@@ -146,6 +146,14 @@ pub fn summary(groups: &[Live], dev: &mut Device) -> String {
         format!("{} {t:.0} C", g.name)
     };
     groups.iter().map(|g| part(g, dev)).collect::<Vec<_>>().join("  ")
+}
+
+/// The hottest reading of a group. `None` if a sensor has no valid reading.
+pub fn hottest(group: &Live, dev: &mut Device, max_valid: f64) -> Option<f64> {
+    group.inputs.iter().try_fold(f64::MIN, |hot, (_, input)| {
+        let t = read(input, dev).ok().filter(|t| *t >= 1.0 && *t <= max_valid)?;
+        Some(hot.max(t))
+    })
 }
 
 pub fn show_sensors(a: &Args) -> Result<(), String> {

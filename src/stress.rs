@@ -149,35 +149,25 @@ fn fits(want: u64, free: Option<u64>, what: &str) -> Result<(), String> {
     }
 }
 
-pub fn run(a: &Args) -> Result<(), String> {
-    let cfg = Config::load(&a.config)?;
-    let load = &a.load;
+/// Run `body` while the load is on. Returns its result and the memory errors.
+pub fn with_load<R>(load: &Load, body: impl FnOnce() -> R) -> Result<(R, u64), String> {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let cpu = load.cpu.unwrap_or(cores);
     if load.mem_gib > 0 {
         fits(load.mem_gib.saturating_mul(GIB), mem_available(), "memory")?;
-    }
-    sys::catch_signals();
-    let mut dev = Device::open(&cfg.device).map_err(|e| format!("{}: {e}", cfg.device))?;
-    let groups = daemon::setup(&cfg, &mut dev)?;
-    if !daemon::temps_below(&groups, &mut dev, CPU_STOP_C, DIMM_STOP_C) {
-        return Err("a temperature is already too high or cannot be read".into());
     }
     let disk = match &load.disk {
         Some(path) => Some(open_disk(path).map_err(|e| format!("{path}: {e}"))?),
         None => None,
     };
     println!(
-        "stress: {cpu} CPU threads, {} GiB memory, disk {}, {} s. Ctrl-C stops it.",
+        "load: {cpu} CPU threads, {} GiB memory, disk {}",
         load.mem_gib,
         if disk.is_some() { "read-only" } else { "off" },
-        load.secs
     );
-
     let stop = AtomicBool::new(false);
     let errors = AtomicU64::new(0);
-    let mut result = Ok(());
-    std::thread::scope(|s| {
+    let result = std::thread::scope(|s| {
         let (stop, errors) = (&stop, &errors);
         for _ in 0..cpu {
             s.spawn(move || cpu_worker(stop));
@@ -197,33 +187,46 @@ pub fn run(a: &Args) -> Result<(), String> {
                 });
             }
         }
+        let result = body();
+        stop.store(true, Ordering::Relaxed);
+        result
+    });
+    Ok((result, errors.load(Ordering::Relaxed)))
+}
 
+pub fn run(a: &Args) -> Result<(), String> {
+    let cfg = Config::load(&a.config)?;
+    let load = &a.load;
+    sys::catch_signals();
+    let mut dev = Device::open(&cfg.device).map_err(|e| format!("{}: {e}", cfg.device))?;
+    let groups = daemon::setup(&cfg, &mut dev)?;
+    if !daemon::temps_below(&groups, &mut dev, CPU_STOP_C, DIMM_STOP_C) {
+        return Err("a temperature is already too high or cannot be read".into());
+    }
+    println!("stress: {} s. Ctrl-C stops it.", load.secs);
+    let (result, errors) = with_load(load, || {
         let start = Instant::now();
-        let mut bad = 0;
-        let mut ticks = 0;
+        let (mut bad, mut ticks) = (0, 0);
         while start.elapsed().as_secs() < load.secs && !sys::stopping() {
             std::thread::sleep(Duration::from_secs(1));
             let ok = daemon::temps_below(&groups, &mut dev, CPU_STOP_C, DIMM_STOP_C);
             bad = if ok { 0 } else { bad + 1 };
             if bad >= BAD_LIMIT {
-                result = Err(format!(
+                return Err(format!(
                     "stopped: CPU above {CPU_STOP_C} C, DIMM above {DIMM_STOP_C} C, or no reading"
                 ));
-                break;
             }
             ticks += 1;
             if ticks % 10 == 0 {
                 println!("{:>4} s  {}", start.elapsed().as_secs(), daemon::summary(&groups, &mut dev));
             }
         }
-        stop.store(true, Ordering::Relaxed);
-    });
-
-    let n = errors.load(Ordering::Relaxed);
+        Ok(())
+    })?;
     if load.mem_gib > 0 {
-        println!("stress: {n} memory errors");
+        println!("stress: {errors} memory errors");
     }
-    if n > 0 {
+    if errors > 0 {
         return Err("memory errors found".into());
     }
     result

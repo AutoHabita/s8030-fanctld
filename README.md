@@ -115,6 +115,7 @@ fanctld sensors              # read the sensors and fans, change nothing
 fanctld run --dry-run        # show the duties, write nothing
 fanctld map                  # find the fans on each PWM channel and save them
 fanctld stress               # load the host for tests
+fanctld tune --mem 32        # measure the curves under load, propose new ones
 fanctld max                  # set all fans to 100%
 ```
 
@@ -136,6 +137,25 @@ fanctld stress --cpu 0 --disk /dev/nvme0n1         # disk reads only
 - Disk load never writes, because writes wear out an SSD. It opens a drive or an existing file read-only.
 - An SSD can return empty areas without a flash read, so those areas make less heat.
 - The command leaves at least 4 GiB of memory free.
+
+## Curve tuning
+
+The tool has built-in default curves. `tune` improves them for your host:
+
+1. It measures the current curves under load.
+2. It holds 100%, 70%, 55%, 45% and 35% duty in turn. It stops at the first duty that does not hold the targets: CPU 75 C, DIMM 60 C.
+3. It makes curves from the lowest duty that holds the targets, and measures them under the same load.
+4. It prints a before and after report, and saves it to `/var/lib/fanctld/tune-report.txt`.
+
+A step ends when no temperature moves more than 1 C in 5 minutes, or after 15 minutes. `tune` does not change the config. Stop the service before you run it:
+
+```sh
+systemd-run --unit=fanctld-tune -p Conflicts=fanctld.service \
+  -p ExecStopPost="/usr/local/sbin/fanctld max" \
+  -p ExecStopPost="/bin/systemctl --no-block start fanctld" \
+  /usr/local/sbin/fanctld tune --mem 32
+journalctl -fu fanctld-tune
+```
 
 ## Install
 

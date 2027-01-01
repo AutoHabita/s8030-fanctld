@@ -46,6 +46,8 @@ pub struct GroupCfg {
     pub poll_secs: u64,
     /// Readings above this are failures.
     pub max_valid_c: f64,
+    /// The built-in curve for the source if not given.
+    #[serde(default)]
     pub curve: Vec<(f64, u8)>,
 }
 
@@ -61,6 +63,12 @@ pub struct FanCfg {
 
 fn d_device() -> String {
     "/dev/ipmi0".into()
+}
+fn default_curve(source: Source) -> Vec<(f64, u8)> {
+    match source {
+        Source::K10temp => vec![(50.0, 40), (65.0, 60), (75.0, 80), (80.0, 100)],
+        Source::Ipmi => vec![(45.0, 40), (55.0, 60), (65.0, 80), (70.0, 100)],
+    }
 }
 fn d_state() -> String {
     "/var/lib/fanctld/fans.toml".into()
@@ -100,7 +108,10 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Config, String> {
-        let c: Config = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut c: Config = toml::from_str(text).map_err(|e| e.to_string())?;
+        for g in c.groups.iter_mut().filter(|g| g.curve.is_empty()) {
+            g.curve = default_curve(g.source);
+        }
         c.check()?;
         Ok(c)
     }
@@ -171,6 +182,14 @@ mod tests {
         let c = Config::parse(SHIPPED).unwrap();
         assert_eq!(c.groups.len(), 2);
         assert!(c.fans.is_empty(), "the shipped config maps its own fans");
+    }
+
+    #[test]
+    fn curves_have_built_in_defaults() {
+        let stripped: String =
+            SHIPPED.lines().filter(|l| !l.starts_with("curve")).map(|l| format!("{l}\n")).collect();
+        let (a, b) = (Config::parse(SHIPPED).unwrap(), Config::parse(&stripped).unwrap());
+        assert!(a.groups.iter().zip(&b.groups).all(|(a, b)| a.curve == b.curve));
     }
 
     #[test]
