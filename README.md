@@ -14,21 +14,7 @@ The only tested system is Proxmox VE 9.3.1. Other Linux distributions with these
 
 ## The problem
 
-The motherboard has no hardware fan curve. The fans stay at a fixed low speed, also under load. `fanctld` supplies the curve in software.
-
-## Status
-
-The service is installed and enabled on the target host. These items operated correctly there:
-
-- The automatic calibration at first start.
-- Fan control at idle, at 40% duty.
-- A service stop and a `SIGKILL`. Each one set the fans to 100%.
-
-No one has tested these items on the host:
-
-- Fan speed increases under load.
-- A watchdog timeout.
-- A host restart.
+The BIOS has no temperature-based fan curve. The fans stay at a fixed low speed, also under load. `fanctld` supplies the curve in software.
 
 ## Fan channels
 
@@ -71,7 +57,10 @@ To calibrate again, stop the service and run `fanctld calibrate`.
 - The daemon sets all fans to 100% when it stops or panics.
 - The systemd unit has a watchdog. It also runs `fanctld max` after a crash or `SIGKILL`.
 
-Limit: if the full host stops responding, the daemon cannot change the fans. The BMC can then keep the last duty.
+Limits:
+
+- If the full host stops responding, the daemon cannot change the fans. The BMC can then keep the last duty.
+- The daemon does not read GPU temperatures. A hot GPU does not increase the fan speed.
 
 ## Build
 
