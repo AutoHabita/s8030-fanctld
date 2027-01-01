@@ -150,7 +150,7 @@ The tool has built-in default curves. `tune` improves them for your host:
 A step ends when no temperature moves more than 1 C in 5 minutes, or after 15 minutes. `tune` does not change the config. Stop the service before you run it:
 
 ```sh
-systemd-run --unit=fanctld-tune -p Conflicts=fanctld.service \
+systemd-run --unit=fanctld-tune -p Conflicts=fanctld.service -p After=fanctld.service \
   -p ExecStopPost="/usr/local/sbin/fanctld max" \
   -p ExecStopPost="/bin/systemctl --no-block start fanctld" \
   /usr/local/sbin/fanctld tune --mem 32
