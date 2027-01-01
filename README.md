@@ -98,6 +98,22 @@ Limits:
 - If the full host stops responding, the daemon cannot change the fans. The BMC can then keep the last duty.
 - The daemon does not read GPU temperatures. A hot GPU does not increase the fan speed.
 
+## Log
+
+The service writes to the system journal. Read it with `journalctl -u fanctld`. It writes one line when the fans speed up, and one line for each 10% when they slow down:
+
+```
+fan duty=43 prev=42 reason=rise trigger=P0_UMC2_CH_D0 trigger_c=42.0 Tctl=35.1 P0_UMC2_CH_D0=42.0 fans=CPU_FAN,SYS_FAN_1
+```
+
+| Key | Meaning |
+|---|---|
+| `duty`, `prev` | The new duty, and the duty in the line before, in % |
+| `reason` | `start`, `rise`, `fall` or `failsafe` |
+| `trigger`, `trigger_c` | The sensor that decides the duty, and its temperature |
+| Sensor names | The last good temperature of each sensor, in C |
+| `fans` | The fans that changed |
+
 ## Build
 
 ```sh

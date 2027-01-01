@@ -1,6 +1,6 @@
 use crate::mapping::{self, ALL_CHANNELS};
 use crate::config::{self, Config, FanCfg, Source};
-use crate::control::{Event, Fan, Group, FULL};
+use crate::control::{log_line, Event, Fan, Group, FULL};
 use crate::ipmi::{self, Device, SensorInfo};
 use crate::{sys, Args};
 use std::path::PathBuf;
@@ -273,6 +273,8 @@ fn control_loop(cfg: &Config, dry: bool) -> Result<(), String> {
     let reassert = Duration::from_secs(cfg.reassert_secs);
     let start = Instant::now();
     let mut write_failures = 0;
+    // The duty in the last log line of each fan.
+    let mut logged: Vec<Option<u8>> = vec![None; fans.len()];
 
     while !sys::stopping() {
         let now = start.elapsed();
@@ -303,42 +305,59 @@ fn control_loop(cfg: &Config, dry: bool) -> Result<(), String> {
         // A failed sensor in any group sends every fan to full speed.
         let failsafe = groups.iter().any(|g| g.state.failed());
         let now = start.elapsed();
-        for (fan, f) in fans.iter_mut().zip(&fan_cfg) {
-            let target = groups
-                .iter()
-                .zip(&demand)
-                .filter(|(g, _)| failsafe || f.groups.is_empty() || f.groups.contains(&g.name))
-                .map(|(_, d)| *d)
-                .fold(if failsafe { FULL as f64 } else { 0.0 }, f64::max);
+        // Fans that changed in the same way share one log line.
+        let mut changes: Vec<((Option<u8>, u8, usize), Vec<&str>)> = Vec::new();
+        for (i, (fan, f)) in fans.iter_mut().zip(&fan_cfg).enumerate() {
+            // The group that asks for the most decides this fan.
+            let (mut target, mut decider) = (0.0, 0);
+            for (gi, (g, d)) in groups.iter().zip(&demand).enumerate() {
+                let applies = failsafe || f.groups.is_empty() || f.groups.contains(&g.name);
+                let leads = if failsafe { g.state.failed() } else { *d > target };
+                if applies && leads {
+                    (target, decider) = (*d, gi);
+                }
+            }
+            if failsafe {
+                target = FULL as f64;
+            }
             let duty = fan.step(target, now, cfg.ramp_down_pct_per_sec);
             if !fan.needs_write(duty, now, reassert) {
                 continue;
             }
-            let changed = fan.last_written() != Some(duty);
-            if dry {
-                if changed {
-                    println!("dry-run: {} (channel {}) -> {duty}%", f.name, f.channel);
-                }
-                fan.wrote(duty, now);
-                continue;
-            }
-            match ipmi::set_duty(&mut dev, f.channel, duty) {
-                Ok(()) => {
-                    write_failures = 0;
-                    // Log only large steps, so that a slow ramp does not fill the journal.
-                    if fan.last_written().is_none_or(|d| duty > d || duty / 10 != d / 10) {
-                        println!("{} (channel {}) -> {duty}%", f.name, f.channel);
-                    }
-                    fan.wrote(duty, now);
-                }
-                Err(e) => {
+            if !dry {
+                if let Err(e) = ipmi::set_duty(&mut dev, f.channel, duty) {
                     write_failures += 1;
                     eprintln!("{} (channel {}): write failed: {e}", f.name, f.channel);
                     if write_failures >= MAX_WRITE_FAILURES {
                         return Err("too many write failures".into());
                     }
+                    continue;
+                }
+                write_failures = 0;
+            }
+            // Log each rise, and a fall only at each 10%, so that a slow ramp
+            // does not fill the journal.
+            if fan.last_written().is_none_or(|d| duty > d || duty / 10 != d / 10) {
+                let key = (logged[i].replace(duty), duty, decider);
+                match changes.iter_mut().find(|c| c.0 == key) {
+                    Some(c) => c.1.push(&f.name),
+                    None => changes.push((key, vec![&f.name])),
                 }
             }
+            fan.wrote(duty, now);
+        }
+        for ((prev, duty, decider), names) in changes {
+            let mut temps = Vec::new();
+            let mut trigger = 0;
+            for (gi, g) in groups.iter().enumerate() {
+                if gi == decider {
+                    trigger = temps.len() + g.state.trigger();
+                }
+                let inputs = g.inputs.iter().enumerate();
+                temps.extend(inputs.map(|(i, (name, _))| (name.as_str(), g.state.last_good(i))));
+            }
+            let line = log_line(prev, duty, failsafe, trigger, &temps, &names);
+            println!("{}{line}", if dry { "dry-run: " } else { "" });
         }
 
         sys::notify("READY=1"); // systemd ignores repeats
