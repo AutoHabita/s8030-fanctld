@@ -38,6 +38,14 @@ After fan mapping:
 
 To map the fans again, stop the service and run `fanctld map`.
 
+## Lowest fan speed
+
+`fanctld map --min` also finds how low each fan can go. For each channel with a fan, it tries 35, 30, 25, 20, 15 and 10% duty. It stops when a fan is below 300 RPM, then sets the channel back to 100%.
+
+- It only reports the result. It does not change `min_duty`, and the tool does not accept a duty below 35%.
+- A fan that turns at a low duty can fail to start from a stop at that duty. Keep a margin.
+- A stalled fan can add a "Lower Critical" event to the BMC event log.
+
 ## Fan channels on the target board
 
 Fan mapping on the target board gave this result:

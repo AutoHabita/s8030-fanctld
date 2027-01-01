@@ -10,7 +10,7 @@ mod tune;
 const USAGE: &str = "usage: fanctld <command> [--config PATH]
   run [--dry-run]            control the fans
   sensors                    read the configured sensors and fans (read-only)
-  map [--dry-run] [--channels 0,1,2]
+  map [--dry-run] [--min] [--channels 0,1,2]
                              find the fans on each PWM channel and save them
   stress [--cpu N] [--mem GIB] [--disk PATH] [--secs N]
                              load the host; stops if it gets too hot
@@ -21,6 +21,8 @@ const USAGE: &str = "usage: fanctld <command> [--config PATH]
 pub struct Args {
     pub config: String,
     pub dry_run: bool,
+    /// Also find the lowest duty of each fan.
+    pub min: bool,
     pub channels: Vec<u8>,
     pub load: stress::Load,
 }
@@ -31,6 +33,7 @@ fn parse_args() -> Result<(String, Args), String> {
     let mut a = Args {
         config: config::DEFAULT_PATH.into(),
         dry_run: false,
+        min: false,
         channels: mapping::ALL_CHANNELS.collect(),
         load: Default::default(),
     };
@@ -38,6 +41,7 @@ fn parse_args() -> Result<(String, Args), String> {
         match arg.as_str() {
             "--config" => a.config = it.next().ok_or("--config needs a path")?,
             "--dry-run" if cmd == "run" || cmd == "map" || cmd == "tune" => a.dry_run = true,
+            "--min" if cmd == "map" => a.min = true,
             "--channels" if cmd == "map" => {
                 let list = it.next().ok_or("--channels needs a list")?;
                 a.channels = list

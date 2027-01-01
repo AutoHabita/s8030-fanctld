@@ -215,7 +215,7 @@ pub fn run(a: &Args) -> Result<(), String> {
 
 fn unnamed(channels: Vec<u8>) -> Vec<FanCfg> {
     let channels = channels.into_iter().map(|c| (c, Vec::new())).collect();
-    mapping::Outcome { channels, silent_fans: Vec::new() }.fans()
+    mapping::Outcome { channels, silent_fans: Vec::new(), lowest: Vec::new() }.fans()
 }
 
 /// Every channel that the BMC accepts. A rejected channel would cause write failures.
@@ -237,7 +237,7 @@ fn find_fans(cfg: &Config, dry: bool, dev: &mut Device, groups: &[Live]) -> Resu
     let sensors = mapping::fan_sensors(dev)?;
     let mut temps = Device::open(&cfg.device).map_err(|e| format!("{}: {e}", cfg.device))?;
     let channels: Vec<u8> = ALL_CHANNELS.collect();
-    let result = mapping::map_channels(dev, &sensors, &channels, &mut || {
+    let result = mapping::map_channels(dev, &sensors, &channels, false, &mut || {
         std::thread::sleep(Duration::from_secs(1));
         sys::notify("WATCHDOG=1");
         temps_safe(groups, &mut temps)
