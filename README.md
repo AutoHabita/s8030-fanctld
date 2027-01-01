@@ -2,6 +2,33 @@
 
 `fanctld` is a fan control daemon for the Tyan S8030GM2NE board with an AMD EPYC CPU, on Proxmox VE.
 
+## The problem
+
+The fans stay at a fixed low speed when the host is under load. The BMC does not increase them enough to cool the DIMMs.
+
+At idle, the sensors showed these speeds:
+
+| Fan | Speed |
+|---|---|
+| `CPU_FAN` | 1380 RPM |
+| `SYS_FAN_1` to `SYS_FAN_4` | 552 RPM |
+
+The BMC event log also has two DIMM events with the status "Upper Critical going high". The limit is 85 C.
+
+| Time (BMC clock, 2026-12-31) | DIMM | Reading at the event | Reading 2 s later |
+|---|---|---|---|
+| 20:29:23 | `P0_UMC3_CH_C0` | 114 C | 55 C |
+| 21:04:32 | `P0_UMC2_CH_D0` | 114 C | 61 C |
+
+The 114 C readings are probably sensor errors, not real temperatures:
+
+- A DIMM cannot cool by more than 50 C in 2 s.
+- The two DIMMs show the same value.
+
+The cause of these readings is not known. The readings 2 s later (55 C and 61 C) are much higher than the idle temperature of approximately 40 C. Thus better cooling under load is still necessary.
+
+`fanctld` treats a DIMM reading above 105 C as a failed read. One such reading does not change the fan speed. 3 in sequence set all fans to 100%.
+
 ## Status
 
 - The unit tests pass.
