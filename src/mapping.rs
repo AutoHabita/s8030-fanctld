@@ -107,7 +107,7 @@ pub fn map_channels(
     let mut out = Outcome { channels: Vec::new(), silent_fans: Vec::new(), lowest: Vec::new() };
     let mut seen = vec![false; fans.len()];
     for &ch in &accepted {
-        let mut rpms = |dev: &mut dyn Transport,
+        let rpms = |dev: &mut dyn Transport,
                         settle: &mut dyn FnMut() -> Result<(), String>|
          -> Result<Vec<Option<f64>>, String> {
             settle()?;
@@ -217,9 +217,10 @@ pub fn run(a: &Args) -> Result<(), String> {
     // A second handle, because `dev` is in use while the temperatures are read.
     let mut temps = Device::open(&cfg.device).map_err(|e| format!("{}: {e}", cfg.device))?;
     let fans = fan_sensors(&mut dev)?;
+    let mut watch = daemon::Watch::new(&groups, &cfg, ABORT_C, ABORT_C);
     let outcome = map_channels(&mut dev, &fans, &a.channels, a.min, &mut || {
         std::thread::sleep(Duration::from_secs(1));
-        daemon::temps_safe(&groups, &mut temps)
+        watch.check(&groups, &mut temps).map(|why| eprintln!("map: {why}")).is_none()
     })?;
     if !outcome.complete() {
         return Err("fan mapping is not complete; the result was not saved".into());

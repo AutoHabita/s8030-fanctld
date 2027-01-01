@@ -65,6 +65,8 @@ If the new curves fail the proof, `tune` adds 5% duty and tests again, at most 3
 - The proof uses no forecast. It waits for level temperatures.
 - A step that reaches 15 minutes without a result does not pass.
 
+The BMC sometimes has no reading for a DIMM for some seconds. `tune` keeps the last good value. It stops if a sensor has no valid reading for 20 s.
+
 ## Limits of the method
 
 - `tune` measures idle and full load only. The duties between these points are straight lines, not measurements.

@@ -294,7 +294,7 @@ struct Rig {
     dev: Device,
     groups: Vec<daemon::Live>,
     limits: Vec<Limits>,
-    max_valid: Vec<f64>,
+    watch: daemon::Watch,
     channels: Vec<u8>,
     fans: Vec<SensorInfo>,
     floor: u8,
@@ -311,13 +311,15 @@ fn cpu_energy_uj() -> Option<u64> {
 }
 
 impl Rig {
-    /// The hottest valid reading of each group. `None` if a sensor has no valid reading.
+    /// Read all sensors. Returns the reason to stop, if there is one.
+    fn check(&mut self) -> Option<String> {
+        self.watch.check(&self.groups, &mut self.dev)
+    }
+
+    /// Hottest last good value of each group.
     fn temps(&mut self) -> Option<Vec<f64>> {
-        let mut out = Vec::new();
-        for (g, max) in self.groups.iter().zip(&self.max_valid) {
-            out.push(daemon::hottest(g, &mut self.dev, *max)?);
-        }
-        Some(out)
+        self.check();
+        self.watch.temps()
     }
 
     fn set_all(&mut self, duty: u8) -> Result<(), String> {
@@ -374,7 +376,7 @@ impl Rig {
         };
         let mut fan = Fan::new(self.floor);
         let mut window = Window::default();
-        let (mut bad, mut written, mut printed) = (0, None, 0);
+        let (mut written, mut printed) = (None, 0);
         let start = Instant::now();
         let energy = cpu_energy_uj();
         loop {
@@ -383,11 +385,8 @@ impl Rig {
                 return Err("stopped by a signal".into());
             }
             let now = start.elapsed();
-            let temps = self.temps();
-            let safe = temps
-                .as_ref()
-                .is_some_and(|t| t.iter().zip(&self.limits).all(|(t, l)| *t < l.stop));
-            bad = if safe { 0 } else { bad + 1 };
+            let stop = self.check();
+            let temps = self.watch.temps();
             let duty = match (&mode, &temps) {
                 (Mode::Fixed(d), _) => *d,
                 (Mode::Curves(_), Some(t)) => {
@@ -401,7 +400,7 @@ impl Rig {
                         .fold(0.0, f64::max);
                     fan.step(demand, now, self.ramp)
                 }
-                // No reading: full speed until there is one.
+                // No reading yet: full speed until there is one.
                 (Mode::Curves(_), None) => FULL,
             };
             if written != Some(duty) {
@@ -413,7 +412,12 @@ impl Rig {
                 writeln_io(&mut self.log, &format!("{},{},{duty},{}", self.step, now.as_secs(), list.join(",")))?;
                 window.push(now.as_secs(), t);
             }
-            let end = if bad >= 3 {
+            let end = if let Some(why) = stop {
+                println!("    stopped: {why}");
+                // A lost sensor ends the run. Heat ends only this step.
+                if why.contains("no valid reading") {
+                    return Err(why);
+                }
                 Some(End::TooHot)
             } else {
                 window.judge(now.as_secs(), &self.limits, rule)
@@ -541,11 +545,14 @@ pub fn run(a: &Args) -> Result<(), String> {
     let mut log = std::fs::File::create(&samples).map_err(|e| format!("{}: {e}", samples.display()))?;
     let names: Vec<&str> = cfg.groups.iter().map(|g| g.name.as_str()).collect();
     writeln_io(&mut log, &format!("step,seconds,duty,{}", names.join(",")))?;
+    let stops: Vec<Limits> = cfg.groups.iter().map(|g| limits(g.source)).collect();
+    let cpu_stop = limits(Source::K10temp).stop;
+    let watch = daemon::Watch::new(&groups, &cfg, cpu_stop, limits(Source::Ipmi).stop);
     let mut rig = Rig {
         dev,
         groups,
-        limits: cfg.groups.iter().map(|g| limits(g.source)).collect(),
-        max_valid: cfg.groups.iter().map(|g| g.max_valid_c).collect(),
+        limits: stops,
+        watch,
         channels,
         fans,
         floor: cfg.min_duty,
@@ -607,7 +614,7 @@ fn idle_baseline(rig: &mut Rig) -> Result<(Vec<f64>, Measure), String> {
     println!("[1/5] cool down at 100% (no load, until the temperatures are level)");
     let cold = rig.step(Mode::Fixed(FULL), Rule::Strict)?;
     if cold.end != End::Settled {
-        return Err("the temperatures did not settle at 100%; is the host busy?".into());
+        return Err(format!("the temperatures did not settle at 100% ({:?}); is the host busy?", cold.end));
     }
     println!("[2/5] idle at {}% (no load)", rig.floor);
     let idle = rig.step(Mode::Fixed(rig.floor), Rule::Forecast)?;

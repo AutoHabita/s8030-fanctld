@@ -1,6 +1,7 @@
 mod config;
 mod control;
 mod daemon;
+mod guard;
 mod ipmi;
 mod mapping;
 mod stress;

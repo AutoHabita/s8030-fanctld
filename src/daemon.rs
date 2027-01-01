@@ -1,6 +1,7 @@
 use crate::mapping::{self, ALL_CHANNELS};
 use crate::config::{self, Config, FanCfg, Source};
 use crate::control::{Event, Fan, Group, FULL};
+use crate::guard::Guard;
 use crate::ipmi::{self, Device, SensorInfo};
 use crate::{sys, Args};
 use std::path::PathBuf;
@@ -121,22 +122,38 @@ fn read(input: &Input, dev: &mut Device) -> Result<f64, String> {
     }
 }
 
-/// True if every CPU and DIMM sensor reads, and is below the mapping limit.
-pub fn temps_safe(groups: &[Live], dev: &mut Device) -> bool {
-    groups.iter().flat_map(|g| &g.inputs).all(|(_, input)| {
-        read(input, dev).is_ok_and(|t| t >= 1.0 && t < mapping::ABORT_C)
-    })
+/// Watches all sensors of all groups. `limit` gives the stop temperature for the
+/// CPU and for the DIMMs.
+pub struct Watch {
+    guard: Guard,
 }
 
-/// Like `temps_safe`, with one limit for the CPU and one for the DIMMs.
-pub fn temps_below(groups: &[Live], dev: &mut Device, cpu: f64, dimm: f64) -> bool {
-    groups.iter().flat_map(|g| &g.inputs).all(|(_, input)| {
-        let max = match input {
-            Input::Hwmon(_) => cpu,
-            Input::Ipmi(_) => dimm,
-        };
-        read(input, dev).is_ok_and(|t| t >= 1.0 && t < max)
-    })
+impl Watch {
+    pub fn new(groups: &[Live], cfg: &Config, cpu: f64, dimm: f64) -> Watch {
+        let mut sensors = Vec::new();
+        for (i, (g, c)) in groups.iter().zip(&cfg.groups).enumerate() {
+            for (name, input) in &g.inputs {
+                let limit = match input {
+                    Input::Hwmon(_) => cpu,
+                    Input::Ipmi(_) => dimm,
+                };
+                sensors.push((name.clone(), i, limit, c.max_valid_c));
+            }
+        }
+        Watch { guard: Guard::new(sensors, Instant::now()) }
+    }
+
+    /// Read every sensor. Returns the reason to stop, if there is one.
+    pub fn check(&mut self, groups: &[Live], dev: &mut Device) -> Option<String> {
+        let readings: Vec<Option<f64>> =
+            groups.iter().flat_map(|g| &g.inputs).map(|(_, i)| read(i, dev).ok()).collect();
+        self.guard.record(&readings, Instant::now())
+    }
+
+    /// Hottest last good value of each group.
+    pub fn temps(&self) -> Option<Vec<f64>> {
+        self.guard.temps()
+    }
 }
 
 /// The hottest reading of each group, for one line of output.
@@ -146,14 +163,6 @@ pub fn summary(groups: &[Live], dev: &mut Device) -> String {
         format!("{} {t:.0} C", g.name)
     };
     groups.iter().map(|g| part(g, dev)).collect::<Vec<_>>().join("  ")
-}
-
-/// The hottest reading of a group. `None` if a sensor has no valid reading.
-pub fn hottest(group: &Live, dev: &mut Device, max_valid: f64) -> Option<f64> {
-    group.inputs.iter().try_fold(f64::MIN, |hot, (_, input)| {
-        let t = read(input, dev).ok().filter(|t| *t >= 1.0 && *t <= max_valid)?;
-        Some(hot.max(t))
-    })
 }
 
 fn warn_default_curves(cfg: &Config) {
@@ -237,10 +246,11 @@ fn find_fans(cfg: &Config, dry: bool, dev: &mut Device, groups: &[Live]) -> Resu
     let sensors = mapping::fan_sensors(dev)?;
     let mut temps = Device::open(&cfg.device).map_err(|e| format!("{}: {e}", cfg.device))?;
     let channels: Vec<u8> = ALL_CHANNELS.collect();
+    let mut watch = Watch::new(groups, cfg, mapping::ABORT_C, mapping::ABORT_C);
     let result = mapping::map_channels(dev, &sensors, &channels, false, &mut || {
         std::thread::sleep(Duration::from_secs(1));
         sys::notify("WATCHDOG=1");
-        temps_safe(groups, &mut temps)
+        watch.check(groups, &mut temps).map(|why| eprintln!("map: {why}")).is_none()
     });
     match result {
         Ok(o) if o.complete() => {
