@@ -13,7 +13,15 @@ use std::time::{Duration, Instant};
 const GRID: u8 = 5;
 /// Length of the trend that decides if a temperature still moves.
 const SPAN_SECS: u64 = 180;
-const MIN_STEP_SECS: u64 = 240;
+const MIN_STEP_SECS: u64 = 180;
+/// A forecast is used only if it stayed within 1 C for this long.
+const FORECAST_STABLE_SECS: u64 = 60;
+/// A forecast can be this far from the present temperature at most.
+const FORECAST_REACH_C: f64 = 3.0;
+/// Room below the target for a pass that comes from a forecast.
+const FORECAST_MARGIN_C: f64 = 1.0;
+/// The first seconds of a step are fan spin-up and CPU boost, not the trend.
+const SKIP_SECS: u64 = 20;
 const MAX_STEP_SECS: u64 = 900;
 /// Settled: no temperature moves faster than this (0.2 C per minute).
 const SETTLED_SLOPE: f64 = 0.2 / 60.0;
@@ -36,35 +44,96 @@ fn limits(source: Source) -> Limits {
     }
 }
 
-/// Recent temperatures. A line through them shows the trend, which works also
-/// with sensors that only report whole degrees.
+/// Fit `T(t) = end + b * exp(-t / tau)` and return (end, tau). This is how a
+/// heat sink approaches its final temperature.
+fn fit(samples: &[(u64, f64)]) -> Option<(f64, f64)> {
+    let n = samples.len() as f64;
+    if n < 20.0 {
+        return None;
+    }
+    let mut best: Option<(f64, f64, f64)> = None;
+    for tau in (20..=600).step_by(10).map(|t| t as f64) {
+        let (mut sx, mut sy, mut sxx, mut sxy, mut syy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for &(t, y) in samples {
+            let x = (-(t as f64) / tau).exp();
+            sx += x;
+            sy += y;
+            sxx += x * x;
+            sxy += x * y;
+            syy += y * y;
+        }
+        let (vx, cov, vy) = (sxx - sx * sx / n, sxy - sx * sy / n, syy - sy * sy / n);
+        if vx <= 1e-9 {
+            continue;
+        }
+        let b = cov / vx;
+        let error = vy - b * cov;
+        if best.is_none_or(|(e, _, _)| error < e) {
+            best = Some((error, (sy - b * sx) / n, tau));
+        }
+    }
+    best.map(|(_, end, tau)| (end, tau))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Rule {
+    /// Only a level temperature ends the step. For baselines and for proof.
+    Strict,
+    /// A stable forecast can end the step.
+    Forecast,
+    /// Like `Forecast`, and a step that cannot pass ends early.
+    Search,
+}
+
+/// The temperatures of one step.
 #[derive(Default)]
-struct Window(VecDeque<(u64, Vec<f64>)>);
+struct Window {
+    all: Vec<(u64, Vec<f64>)>,
+    /// Forecasts of the last minute: time, and (end, tau) for each group.
+    forecasts: VecDeque<(u64, Vec<(f64, f64)>)>,
+}
 
 impl Window {
     fn push(&mut self, secs: u64, temps: Vec<f64>) {
-        self.0.push_back((secs, temps));
-        while self.0.front().is_some_and(|f| secs - f.0 > SPAN_SECS) {
-            self.0.pop_front();
+        self.all.push((secs, temps));
+        let now: Option<Vec<_>> = (0..self.groups())
+            .map(|i| {
+                let series: Vec<_> =
+                    self.all.iter().filter(|s| s.0 >= SKIP_SECS).map(|s| (s.0, s.1[i])).collect();
+                fit(&series)
+            })
+            .collect();
+        if let Some(f) = now {
+            self.forecasts.push_back((secs, f));
+        }
+        while self.forecasts.get(1).is_some_and(|f| secs - f.0 >= FORECAST_STABLE_SECS) {
+            self.forecasts.pop_front();
         }
     }
 
+    fn recent(&self, secs: u64) -> impl Iterator<Item = &(u64, Vec<f64>)> {
+        let last = self.all.last().map_or(0, |s| s.0);
+        self.all.iter().filter(move |s| last - s.0 <= secs)
+    }
+
+    /// True if there is enough data for a trend.
     fn full(&self) -> bool {
-        matches!((self.0.front(), self.0.back()), (Some(a), Some(b)) if b.0 - a.0 >= SPAN_SECS - 10)
+        self.all.last().is_some_and(|l| l.0 - self.all[0].0 >= SPAN_SECS - 10)
     }
 
     fn groups(&self) -> usize {
-        self.0.back().map_or(0, |s| s.1.len())
+        self.all.last().map_or(0, |s| s.1.len())
     }
 
-    /// Degrees per second, by least squares.
+    /// Degrees per second over the last minutes, by least squares. It works
+    /// also with sensors that only report whole degrees.
     fn slopes(&self) -> Vec<f64> {
-        let n = self.0.len() as f64;
-        let mean_t = self.0.iter().map(|s| s.0 as f64).sum::<f64>() / n;
-        let spread: f64 = self.0.iter().map(|s| (s.0 as f64 - mean_t).powi(2)).sum();
+        let data: Vec<_> = self.recent(SPAN_SECS).collect();
+        let mean_t = data.iter().map(|s| s.0 as f64).sum::<f64>() / data.len() as f64;
+        let spread: f64 = data.iter().map(|s| (s.0 as f64 - mean_t).powi(2)).sum();
         (0..self.groups())
             .map(|i| {
-                let sum: f64 = self.0.iter().map(|s| (s.0 as f64 - mean_t) * s.1[i]).sum();
+                let sum: f64 = data.iter().map(|s| (s.0 as f64 - mean_t) * s.1[i]).sum();
                 if spread > 0.0 { sum / spread } else { 0.0 }
             })
             .collect()
@@ -72,25 +141,60 @@ impl Window {
 
     /// Mean of the last minute. It removes short CPU spikes.
     fn mean(&self) -> Vec<f64> {
-        let Some(last) = self.0.back() else { return Vec::new() };
-        let recent: Vec<_> = self.0.iter().filter(|s| last.0 - s.0 <= 60).collect();
-        (0..last.1.len())
-            .map(|i| recent.iter().map(|s| s.1[i]).sum::<f64>() / recent.len() as f64)
+        let data: Vec<_> = self.recent(60).collect();
+        (0..self.groups())
+            .map(|i| data.iter().map(|s| s.1[i]).sum::<f64>() / data.len() as f64)
             .collect()
     }
 
-    /// Decide if a step can end. `early` also ends a step that cannot pass.
-    fn judge(&self, secs: u64, limits: &[Limits], early: bool) -> Option<End> {
-        let (mean, slopes) = (self.mean(), self.slopes());
-        let too_warm = mean
-            .iter()
-            .zip(&slopes)
-            .zip(limits)
-            .any(|((t, k), l)| *t > l.target && *k >= 0.0);
-        if early && secs >= MIN_STEP_SECS / 2 && too_warm {
-            Some(End::TooWarm)
-        } else if secs >= MIN_STEP_SECS && self.full() && slopes.iter().all(|k| k.abs() <= SETTLED_SLOPE) {
+    /// The final temperatures, if the fit is steady enough to trust.
+    fn forecast(&self) -> Option<Vec<f64>> {
+        let (first, last) = (self.forecasts.front()?, self.forecasts.back()?);
+        if last.0 - first.0 < FORECAST_STABLE_SECS - 5 {
+            return None;
+        }
+        let mean = self.mean();
+        (0..self.groups())
+            .map(|i| {
+                let ends = self.forecasts.iter().map(|f| f.1[i].0);
+                let (lo, hi) = ends.fold((f64::MAX, f64::MIN), |(l, h), v| (l.min(v), h.max(v)));
+                let (end, tau) = last.1[i];
+                let near = (end - mean[i]).abs();
+                // A level temperature needs no time constant. A moving one
+                // must have been seen for one time constant.
+                let seen = near < 0.7 || tau <= last.0 as f64;
+                (hi - lo <= 1.0 && near <= FORECAST_REACH_C && seen).then_some(end)
+            })
+            .collect()
+    }
+
+    fn judge(&self, secs: u64, limits: &[Limits], rule: Rule) -> Option<End> {
+        let slopes = self.slopes();
+        let level = self.full() && slopes.iter().all(|k| k.abs() <= SETTLED_SLOPE);
+        let forecast = self.forecast().filter(|_| rule != Rule::Strict);
+        if rule == Rule::Search && secs >= 90 {
+            let hot_forecast = forecast
+                .as_ref()
+                .is_some_and(|f| f.iter().zip(limits).any(|(t, l)| *t > l.target + 1.0));
+            let hot_now = self
+                .mean()
+                .iter()
+                .zip(&slopes)
+                .zip(limits)
+                .any(|((t, k), l)| *t > l.target + 1.0 && *k >= 0.0);
+            if hot_forecast || hot_now {
+                return Some(End::TooWarm);
+            }
+        }
+        // A close call is not left to a forecast.
+        let clear = forecast.as_ref().is_some_and(|f| {
+            f.iter().zip(limits).all(|(t, l)| *t <= l.target - FORECAST_MARGIN_C)
+                || f.iter().zip(limits).any(|(t, l)| *t > l.target + 1.0)
+        });
+        if secs >= MIN_STEP_SECS && level {
             Some(End::Settled)
+        } else if secs >= MIN_STEP_SECS && clear {
+            Some(End::Predicted)
         } else if secs >= MAX_STEP_SECS {
             Some(End::Unsettled)
         } else {
@@ -99,14 +203,34 @@ impl Window {
     }
 }
 
-/// Only a settled step can pass, and only with room for the trend that is left.
+/// A step passes if it is level, or if its forecast is clearly below target.
 fn passes(end: End, temps: &[f64], slopes: &[f64], limits: &[Limits]) -> bool {
-    end == End::Settled
-        && temps
-            .iter()
-            .zip(slopes)
-            .zip(limits)
-            .all(|((t, k), l)| t + k.max(0.0) * LOOK_AHEAD_SECS <= l.target)
+    let margin = match end {
+        End::Settled => 0.0,
+        End::Predicted => FORECAST_MARGIN_C,
+        _ => return false,
+    };
+    temps
+        .iter()
+        .zip(slopes)
+        .zip(limits)
+        .all(|((t, k), l)| t + k.max(0.0) * LOOK_AHEAD_SECS <= l.target - margin)
+}
+
+/// Estimate the duty that gives the target, from two measured points. The
+/// temperature is close to `a + b / duty`, because more air removes more heat.
+fn estimate(low: (u8, &[f64]), high: (u8, &[f64]), limits: &[Limits]) -> Option<u8> {
+    let (x0, x1) = (1.0 / low.0 as f64, 1.0 / high.0 as f64);
+    let mut need: Option<f64> = None;
+    for (i, l) in limits.iter().enumerate() {
+        let b = (low.1[i] - high.1[i]) / (x0 - x1);
+        let room = l.target - FORECAST_MARGIN_C - (high.1[i] - b * x1);
+        if b > 0.0 && room > 0.0 {
+            let duty = b / room;
+            need = Some(need.map_or(duty, |n: f64| n.max(duty)));
+        }
+    }
+    need.map(|d| (d.min(FULL as f64) / GRID as f64).ceil() as u8 * GRID)
 }
 
 /// Binary search for the lowest passing duty. `None` ends the search.
@@ -153,6 +277,8 @@ struct Measure {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum End {
     Settled,
+    /// The forecast is stable. `temps` holds the final temperatures.
+    Predicted,
     /// Above a target and not falling.
     TooWarm,
     Unsettled,
@@ -201,6 +327,22 @@ impl Rig {
         Ok(())
     }
 
+    /// Run at 100% until the host is as cool as it was at the start.
+    fn cool_to(&mut self, goal: &[f64]) -> Result<(), String> {
+        let start = Instant::now();
+        self.set_all(FULL)?;
+        while start.elapsed().as_secs() < MAX_STEP_SECS {
+            std::thread::sleep(TICK);
+            if sys::stopping() {
+                return Err("stopped by a signal".into());
+            }
+            if self.temps().is_some_and(|t| t.iter().zip(goal).all(|(t, g)| *t <= g + 2.0)) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// After a hot step, run at 100% until there is room to measure again.
     fn cool_down(&mut self) -> Result<(), String> {
         for _ in 0..(MAX_STEP_SECS / TICK.as_secs()) {
@@ -220,7 +362,7 @@ impl Rig {
     }
 
     /// Hold one mode until `Window::judge` or a safety limit ends the step.
-    fn step(&mut self, mode: Mode, early: bool) -> Result<Measure, String> {
+    fn step(&mut self, mode: Mode, rule: Rule) -> Result<Measure, String> {
         self.cool_down()?;
         self.step += 1;
         let mut control: Vec<Group> = match &mode {
@@ -274,7 +416,7 @@ impl Rig {
             let end = if bad >= 3 {
                 Some(End::TooHot)
             } else {
-                window.judge(now.as_secs(), &self.limits, early)
+                window.judge(now.as_secs(), &self.limits, rule)
             };
             let Some(end) = end else {
                 if now.as_secs() / 60 > printed {
@@ -303,10 +445,16 @@ impl Rig {
                 .map(|f| f.read(&mut self.dev).ok().flatten().unwrap_or(f64::NAN))
                 .collect();
             let inlet = self.inlet.as_ref().and_then(|s| s.read(&mut self.dev).ok().flatten());
+            // With a forecast, the result is where the temperature will end.
+            let forecast = window.forecast().filter(|_| matches!(end, End::Predicted | End::TooWarm));
+            let slopes = match forecast {
+                Some(_) => vec![0.0; window.groups()],
+                None => window.slopes(),
+            };
             let m = Measure {
                 duty,
-                temps: window.mean(),
-                slopes: window.slopes(),
+                temps: forecast.unwrap_or_else(|| window.mean()),
+                slopes,
                 inlet,
                 rpm,
                 watts,
@@ -419,13 +567,13 @@ pub fn run(a: &Args) -> Result<(), String> {
     };
 
     // Before the load adds heat: first remove old heat, then measure idle.
-    let result = idle_baseline(&mut rig).and_then(|idle| {
+    let result = idle_baseline(&mut rig).and_then(|(cold, idle)| {
         if !rig.holds_targets(&idle) {
             return Err(format!("idle does not hold the targets at {}%; is the host busy?", rig.floor));
         }
-        stress::with_load(&load, || tune(&mut rig, &idle, &old))
+        stress::with_load(&load, || tune(&mut rig, &idle, &old)).map(|r| (r, cold))
     });
-    let (tuned, memory_errors) = result.inspect_err(|_| {
+    let ((tuned, memory_errors), cold) = result.inspect_err(|_| {
         let _ = daemon::force_full(&cfg.device, &rig.channels);
     })?;
     let (text, new) = tuned.inspect_err(|_| {
@@ -437,8 +585,8 @@ pub fn run(a: &Args) -> Result<(), String> {
     println!("Saved to {} and {}.", path.display(), samples.display());
 
     // The load is off now. Remove its heat before the new curves take over.
-    println!("cool down at 100% (no load, until the temperatures are level)");
-    let cooled = rig.step(Mode::Fixed(FULL), false);
+    println!("cool down at 100% (no load, until it is as cool as at the start)");
+    let cooled = rig.cool_to(&cold);
     let full = daemon::force_full(&cfg.device, &rig.channels);
     cooled?;
     full?;
@@ -454,14 +602,16 @@ pub fn run(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn idle_baseline(rig: &mut Rig) -> Result<Measure, String> {
+/// Returns the cold temperatures at 100% and the idle measurement.
+fn idle_baseline(rig: &mut Rig) -> Result<(Vec<f64>, Measure), String> {
     println!("[1/5] cool down at 100% (no load, until the temperatures are level)");
-    let cold = rig.step(Mode::Fixed(FULL), false)?;
+    let cold = rig.step(Mode::Fixed(FULL), Rule::Strict)?;
     if cold.end != End::Settled {
         return Err("the temperatures did not settle at 100%; is the host busy?".into());
     }
-    println!("[2/5] idle at {}% (no load, until the temperatures are level)", rig.floor);
-    rig.step(Mode::Fixed(rig.floor), false)
+    println!("[2/5] idle at {}% (no load)", rig.floor);
+    let idle = rig.step(Mode::Fixed(rig.floor), Rule::Forecast)?;
+    Ok((cold.temps, idle))
 }
 
 fn writeln_io(file: &mut std::fs::File, line: &str) -> Result<(), String> {
@@ -474,17 +624,31 @@ type Tuned = (String, Vec<Vec<(f64, u8)>>);
 
 fn tune(rig: &mut Rig, idle: &Measure, old: &[Vec<(f64, u8)>]) -> Result<Tuned, String> {
     println!("[3/5] current curves under load");
-    let before = rig.step(Mode::Curves(old), false)?;
+    let before = rig.step(Mode::Curves(old), Rule::Forecast)?;
 
     println!("[4/5] search for the lowest duty that holds the targets");
+    // The current curves are the first result of the search.
+    let (mut failed, mut best) = (None::<Measure>, None::<Measure>);
+    if rig.holds_targets(&before) {
+        best = Some(before.clone());
+    } else {
+        failed = Some(before.clone());
+    }
     let guess = before.duty.div_ceil(GRID) * GRID;
-    let (mut failed, mut best) = (None, None::<Measure>);
-    while let Some(duty) = next_duty(failed, best.as_ref().map(|m| m.duty), rig.floor, guess) {
-        let m = rig.step(Mode::Fixed(duty), true)?;
+    let duty_of = |m: &Option<Measure>| m.as_ref().map(|m| m.duty);
+    while let Some(mut duty) = next_duty(duty_of(&failed), duty_of(&best), rig.floor, guess) {
+        // With a result on each side, aim instead of halving.
+        if let (Some(f), Some(p)) = (&failed, &best) {
+            let aim = estimate((f.duty, &f.temps), (p.duty, &p.temps), &rig.limits);
+            if let Some(d) = aim {
+                duty = d.clamp(f.duty + 1, p.duty - 1);
+            }
+        }
+        let m = rig.step(Mode::Fixed(duty), Rule::Search)?;
         if rig.holds_targets(&m) {
             best = Some(m);
         } else {
-            failed = Some(duty);
+            failed = Some(m);
         }
     }
     let best = best.ok_or("even 100% does not hold the targets; no curve is proposed")?;
@@ -496,7 +660,7 @@ fn tune(rig: &mut Rig, idle: &Measure, old: &[Vec<(f64, u8)>]) -> Result<Tuned, 
         let new: Vec<_> = (0..idle.temps.len())
             .map(|i| propose(idle.temps[i], best.temps[i], duty, rig.floor, rig.limits[i]))
             .collect();
-        let after = rig.step(Mode::Curves(&new), false)?;
+        let after = rig.step(Mode::Curves(&new), Rule::Strict)?;
         if rig.holds_targets(&after) {
             let mut text = report(rig, &idle.temps, &before, &after, old, &new);
             let drift = before.inlet.zip(after.inlet).map_or(0.0, |(a, b)| (a - b).abs());
@@ -539,34 +703,65 @@ mod tests {
         w
     }
 
+    /// Heating from 45 C to 58 C, in whole degrees as a DIMM reports it.
+    fn heating(t: u64) -> f64 {
+        (58.0 - 13.0 * (-(t as f64) / 200.0).exp()).round()
+    }
+
     #[test]
-    fn a_slow_climb_is_not_settled_and_cannot_pass() {
-        // 0.5 C per minute in whole degrees, as a DIMM sensor reports it.
-        let w = window(MAX_STEP_SECS, |t| (45.0 + t as f64 / 120.0).floor());
-        assert_eq!(w.judge(MIN_STEP_SECS, &[DIMM], false), None);
-        assert_eq!(w.judge(MAX_STEP_SECS, &[DIMM], false), Some(End::Unsettled));
+    fn forecast_finds_the_final_temperature_early() {
+        let w = window(360, heating);
+        let end = w.forecast().expect("stable after 6 minutes")[0];
+        assert!((end - 58.0).abs() < 1.0, "{end}");
+        assert_eq!(w.judge(360, &[DIMM], Rule::Forecast), Some(End::Predicted));
+        assert_eq!(w.judge(360, &[DIMM], Rule::Strict), None, "proof needs a level reading");
+    }
+
+    #[test]
+    fn a_close_forecast_does_not_end_the_step() {
+        let w = window(360, heating);
+        let close = Limits { target: 58.5, stop: 70.0 };
+        assert_eq!(w.judge(360, &[close], Rule::Forecast), None);
+    }
+
+    #[test]
+    fn no_forecast_while_the_end_is_out_of_reach() {
+        assert!(window(100, heating).forecast().is_none());
+        // A straight climb has no end in sight.
+        let w = window(600, |t| 45.0 + t as f64 / 40.0);
+        assert!(w.forecast().is_none());
+        assert_eq!(w.judge(MAX_STEP_SECS, &[DIMM], Rule::Strict), Some(End::Unsettled));
         assert!(!passes(End::Unsettled, &[52.0], &[0.0], &[DIMM]));
     }
 
     #[test]
     fn level_temperature_settles_after_the_minimum_time() {
         let w = window(MIN_STEP_SECS, |t| if t % 40 == 0 { 55.0 } else { 54.0 });
-        assert_eq!(w.judge(MIN_STEP_SECS - 2, &[DIMM], false), None);
-        assert_eq!(w.judge(MIN_STEP_SECS, &[DIMM], false), Some(End::Settled));
+        assert_eq!(w.judge(MIN_STEP_SECS - 2, &[DIMM], Rule::Strict), None);
+        assert_eq!(w.judge(MIN_STEP_SECS, &[DIMM], Rule::Strict), Some(End::Settled));
     }
 
     #[test]
     fn a_step_that_cannot_pass_ends_early_only_if_not_falling() {
-        let rising = window(150, |t| 61.0 + t as f64 / 100.0);
-        assert_eq!(rising.judge(150, &[DIMM], true), Some(End::TooWarm));
-        let falling = window(150, |t| 66.0 - t as f64 / 100.0);
-        assert_eq!(falling.judge(150, &[DIMM], true), None);
+        let rising = window(100, |t| 62.0 + t as f64 / 100.0);
+        assert_eq!(rising.judge(100, &[DIMM], Rule::Search), Some(End::TooWarm));
+        let falling = window(100, |t| 66.0 - t as f64 / 100.0);
+        assert_eq!(falling.judge(100, &[DIMM], Rule::Search), None);
     }
 
     #[test]
-    fn a_pass_needs_room_for_the_remaining_trend() {
-        assert!(passes(End::Settled, &[58.0], &[0.0], &[DIMM]));
+    fn a_pass_needs_room() {
+        assert!(passes(End::Settled, &[59.5], &[0.0], &[DIMM]));
         assert!(!passes(End::Settled, &[59.5], &[SETTLED_SLOPE], &[DIMM]));
+        assert!(!passes(End::Predicted, &[59.5], &[0.0], &[DIMM]));
+    }
+
+    #[test]
+    fn estimate_aims_at_the_target() {
+        // temperature = 38 + 1000 / duty. Target 60 less margin 1 needs 47.6%.
+        let t = |d: f64| vec![38.0 + 1000.0 / d];
+        assert_eq!(estimate((35, &t(35.0)), (66, &t(66.0)), &[DIMM]), Some(50));
+        assert_eq!(estimate((35, &[60.0]), (66, &[60.0]), &[DIMM]), None);
     }
 
     #[test]
