@@ -9,9 +9,9 @@ use std::time::Duration;
 const LOW: u8 = 40;
 const HIGH: u8 = 100;
 const SETTLE_SECS: u32 = 10;
-/// Calibration stops above this CPU or DIMM temperature.
+/// Mapping stops above this CPU or DIMM temperature.
 pub const ABORT_C: f64 = 70.0;
-/// Bad temperature checks in sequence before calibration stops.
+/// Bad temperature checks in sequence before mapping stops.
 const BAD_LIMIT: u32 = 3;
 pub const ALL_CHANNELS: std::ops::Range<u8> = 0..8;
 
@@ -70,7 +70,7 @@ pub fn fan_sensors(dev: &mut dyn Transport) -> Result<Vec<SensorInfo>, String> {
 }
 
 /// `check` waits about one second and returns false if a temperature is not safe.
-pub fn calibrate(
+pub fn map_channels(
     dev: &mut dyn Transport,
     fans: &[SensorInfo],
     channels: &[u8],
@@ -119,19 +119,19 @@ pub fn calibrate(
             }
         }
         let list = if hits.is_empty() { "no fan responded".into() } else { hits.join(", ") };
-        println!("calibrate: channel {ch}: {list}");
+        println!("map: channel {ch}: {list}");
         out.channels.push((ch, hits));
     }
     out.silent_fans =
         fans.iter().zip(seen).filter(|(_, s)| !s).map(|(f, _)| f.name.clone()).collect();
     for f in &out.silent_fans {
-        println!("calibrate: WARNING: {f} did not respond to any channel");
+        println!("map: WARNING: {f} did not respond to any channel");
     }
     Ok(out)
 }
 
 pub fn save(path: &str, fans: &[FanCfg]) -> Result<(), String> {
-    let mut text = String::from("# Written by fanctld calibration. Delete to calibrate again.\n");
+    let mut text = String::from("# Written by fanctld fan mapping. Delete to map the fans again.\n");
     for f in fans {
         text += &format!("[[fan]]\nname = \"{}\"\nchannel = {}\n", f.name.escape_default(), f.channel);
     }
@@ -147,11 +147,11 @@ pub fn save(path: &str, fans: &[FanCfg]) -> Result<(), String> {
     write().map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The `calibrate` command.
+/// The `map` command.
 pub fn run(a: &Args) -> Result<(), String> {
     let cfg = Config::load(&a.config)?;
     println!(
-        "Calibration takes about {} seconds. Fan speeds will change.",
+        "Fan mapping takes about {} seconds. Fan speeds will change.",
         a.channels.len() as u32 * SETTLE_SECS * 2
     );
     if a.dry_run {
@@ -168,12 +168,12 @@ pub fn run(a: &Args) -> Result<(), String> {
     let temp = sys::find_k10temp()?;
     let mut dev = Device::open(&cfg.device).map_err(|e| format!("{}: {e}", cfg.device))?;
     let fans = fan_sensors(&mut dev)?;
-    let outcome = calibrate(&mut dev, &fans, &a.channels, &mut || {
+    let outcome = map_channels(&mut dev, &fans, &a.channels, &mut || {
         std::thread::sleep(Duration::from_secs(1));
         sys::read_millideg(&temp).is_some_and(|t| t > 0.0 && t < ABORT_C)
     })?;
     if !outcome.complete() {
-        return Err("calibration is not complete; the result was not saved".into());
+        return Err("fan mapping is not complete; the result was not saved".into());
     }
     save(&cfg.state_file, &outcome.fans())?;
     println!("Saved to {}. Tested channels are at {HIGH}%.", cfg.state_file);
@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn maps_channels_and_restores() {
         let (mut b, fans) = bmc(&[]);
-        let o = calibrate(&mut b, &fans, &[0, 1, 2, 3], &mut || true).unwrap();
+        let o = map_channels(&mut b, &fans, &[0, 1, 2, 3], &mut || true).unwrap();
         assert!(o.complete());
         let names: Vec<_> = o.fans().into_iter().map(|f| (f.channel, f.name)).collect();
         assert_eq!(names, [(0, "FAN0".into()), (1, "FAN1".into()), (2, "FAN2".into())]);
@@ -228,7 +228,7 @@ mod tests {
     #[test]
     fn silent_fan_keeps_channel_but_is_not_complete() {
         let (mut b, fans) = bmc(&[1]);
-        let o = calibrate(&mut b, &fans, &[0, 1, 2], &mut || true).unwrap();
+        let o = map_channels(&mut b, &fans, &[0, 1, 2], &mut || true).unwrap();
         assert!(!o.complete());
         assert_eq!(o.fans().len(), 3);
     }
@@ -237,7 +237,7 @@ mod tests {
     fn hot_system_stops_and_restores() {
         let (mut b, fans) = bmc(&[]);
         let mut n = 0;
-        let r = calibrate(&mut b, &fans, &[0, 1, 2], &mut || {
+        let r = map_channels(&mut b, &fans, &[0, 1, 2], &mut || {
             n += 1;
             n <= 10 // safe for the first wait only, so that one channel is LOW
         });
@@ -249,7 +249,7 @@ mod tests {
     fn one_bad_check_is_tolerated() {
         let (mut b, fans) = bmc(&[]);
         let mut n = 0;
-        let r = calibrate(&mut b, &fans, &[0], &mut || {
+        let r = map_channels(&mut b, &fans, &[0], &mut || {
             n += 1;
             n != 5
         });
@@ -261,7 +261,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("fanctld-test-{}.toml", std::process::id()));
         let path = path.to_str().unwrap();
         let (mut b, fans) = bmc(&[]);
-        let o = calibrate(&mut b, &fans, &[0, 1, 2], &mut || true).unwrap();
+        let o = map_channels(&mut b, &fans, &[0, 1, 2], &mut || true).unwrap();
         save(path, &o.fans()).unwrap();
         let loaded = crate::config::load_fans(path).unwrap();
         std::fs::remove_file(path).ok();

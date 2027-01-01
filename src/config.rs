@@ -18,12 +18,12 @@ pub struct Config {
     pub reassert_secs: u64,
     #[serde(default = "d_failures")]
     pub max_failures: u32,
-    /// Where calibration saves the fan list.
+    /// Where fan mapping saves the fan list.
     #[serde(default = "d_state")]
     pub state_file: String,
     #[serde(rename = "group")]
     pub groups: Vec<GroupCfg>,
-    /// Empty means that calibration finds the fans.
+    /// Empty means that fan mapping finds the fans.
     #[serde(rename = "fan", default)]
     pub fans: Vec<FanCfg>,
 }
@@ -87,7 +87,7 @@ struct State {
     fan: Vec<FanCfg>,
 }
 
-/// Read the fan list that calibration saved.
+/// Read the fan list that fan mapping saved.
 pub fn load_fans(path: &str) -> Option<Vec<FanCfg>> {
     let state: State = toml::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     Some(state.fan).filter(|f| !f.is_empty())
@@ -170,7 +170,7 @@ mod tests {
     fn shipped_config_is_valid() {
         let c = Config::parse(SHIPPED).unwrap();
         assert_eq!(c.groups.len(), 2);
-        assert!(c.fans.is_empty(), "the shipped config calibrates itself");
+        assert!(c.fans.is_empty(), "the shipped config maps its own fans");
     }
 
     #[test]

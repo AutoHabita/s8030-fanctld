@@ -20,7 +20,7 @@ poll_secs = 5
 max_valid_c = 105
 curve = [[45, 40], [55, 60], [65, 80], [70, 100]]
 
-# Fans: on first start the daemon calibrates and saves the result to
+# Fans: on first start the daemon maps the fans and saves the result to
 # /var/lib/fanctld/fans.toml. To set the fans by hand, add entries like this.
 # Entries here override the saved result. Without "groups", a fan follows all.
 # [[fan]]

@@ -1,14 +1,14 @@
-mod calibrate;
 mod config;
 mod control;
 mod daemon;
 mod ipmi;
+mod mapping;
 mod sys;
 
 const USAGE: &str = "usage: fanctld <command> [--config PATH]
   run [--dry-run]            control the fans
   sensors                    read the configured sensors and fans (read-only)
-  calibrate [--dry-run] [--channels 0,1,2]
+  map [--dry-run] [--channels 0,1,2]
                              find the fans on each PWM channel and save them
   max                        set all fans to 100%";
 
@@ -24,13 +24,13 @@ fn parse_args() -> Result<(String, Args), String> {
     let mut a = Args {
         config: config::DEFAULT_PATH.into(),
         dry_run: false,
-        channels: calibrate::ALL_CHANNELS.collect(),
+        channels: mapping::ALL_CHANNELS.collect(),
     };
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--config" => a.config = it.next().ok_or("--config needs a path")?,
-            "--dry-run" if cmd == "run" || cmd == "calibrate" => a.dry_run = true,
-            "--channels" if cmd == "calibrate" => {
+            "--dry-run" if cmd == "run" || cmd == "map" => a.dry_run = true,
+            "--channels" if cmd == "map" => {
                 let list = it.next().ok_or("--channels needs a list")?;
                 a.channels = list
                     .split(',')
@@ -47,7 +47,7 @@ fn main() {
     let result = parse_args().and_then(|(cmd, a)| match cmd.as_str() {
         "run" => daemon::run(&a),
         "sensors" => daemon::show_sensors(&a),
-        "calibrate" => calibrate::run(&a),
+        "map" => mapping::run(&a),
         "max" => daemon::max(&a),
         _ => Err(USAGE.into()),
     });

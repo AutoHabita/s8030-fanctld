@@ -59,7 +59,7 @@ pub fn notify(state: &str) {
 #[cfg(not(target_os = "linux"))]
 pub fn notify(_: &str) {}
 
-/// Stops the daemon and calibration from running at the same time.
+/// Stops the daemon and fan mapping from running at the same time.
 pub fn lock() -> io::Result<fs::File> {
     let f = fs::OpenOptions::new().create(true).write(true).truncate(false).open("/run/fanctld.lock")?;
     // SAFETY: valid file descriptor.

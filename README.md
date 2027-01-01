@@ -16,9 +16,16 @@ The only tested system is Proxmox VE 9.3.1. Other Linux distributions with these
 
 The BIOS has no temperature-based fan curve. The fans stay at a fixed low speed, also under load. `fanctld` supplies the curve in software.
 
+## Goal
+
+Keep the host cool and quiet. There are two steps:
+
+1. **Fan mapping.** Find which PWM channel drives which fan. The tool does this automatically.
+2. **Curve tuning.** Find the lowest duty that holds the temperatures under a real load. This step is not done yet. The curves in `fanctld.toml` are starting values.
+
 ## Fan channels
 
-Calibration on the target board gave this result:
+Fan mapping on the target board gave this result:
 
 | PWM channel | Fan |
 |---|---|
@@ -30,11 +37,11 @@ Calibration on the target board gave this result:
 | 5 | `SYS_FAN_4` |
 | 6, 7 | no fan responded |
 
-## Calibration
+## Fan mapping
 
-Calibration finds which fans each PWM channel drives. It changes one channel at a time and measures the fan speeds.
+Fan mapping finds which fans each PWM channel drives. It changes one channel at a time and measures the fan speeds. It does not measure or change the fan curves.
 
-If the config has no `[[fan]]` entries and there is no saved result, the daemon calibrates at first start. This takes approximately 160 s.
+If the config has no `[[fan]]` entries and there is no saved result, the daemon maps the fans at first start. This takes approximately 160 s.
 
 ```mermaid
 flowchart TD
@@ -57,18 +64,18 @@ Example from the target board, for channel 2:
 | `SYS_FAN_1` | 2208 RPM | 828 RPM | Channel 2 drives this fan |
 | `CPU_FAN` | 2208 RPM | 2208 RPM | No response |
 
-Safety during calibration:
+Safety during fan mapping:
 
 - Only one channel at a time is at 40%.
-- Calibration checks the CPU and DIMM temperatures each second. It stops after 3 bad checks in sequence. A check is bad if a temperature is 70 C or more, or cannot be read.
-- If calibration stops early, it sets the channel under test back to 100% and saves nothing.
+- Fan mapping checks the CPU and DIMM temperatures each second. It stops after 3 bad checks in sequence. A check is bad if a temperature is 70 C or more, or cannot be read.
+- If fan mapping stops early, it sets the channel under test back to 100% and saves nothing.
 
-After calibration:
+After fan mapping:
 
 - The daemon drives all channels that the BMC accepts, also those where no fan responded.
-- If calibration is not complete at first start, all channels follow the curves.
+- If fan mapping is not complete at first start, all channels follow the curves.
 
-To calibrate again, stop the service and run `fanctld calibrate`. This command checks only the CPU temperature.
+To map the fans again, stop the service and run `fanctld map`. This command checks only the CPU temperature.
 
 ## How it operates
 
@@ -106,13 +113,13 @@ The result is one static binary.
 ```sh
 fanctld sensors              # read the sensors and fans, change nothing
 fanctld run --dry-run        # show the duties, write nothing
-fanctld calibrate            # find the fans on each PWM channel and save them
+fanctld map                  # find the fans on each PWM channel and save them
 fanctld max                  # set all fans to 100%
 ```
 
 Each command accepts `--config PATH`. The default is `/etc/fanctld.toml`.
 
-`calibrate` changes the fan speeds and does not ask for confirmation. Each tested channel stays at 100% after the test.
+`map` changes the fan speeds and does not ask for confirmation. Each tested channel stays at 100% after the test.
 
 ## Install
 

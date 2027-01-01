@@ -1,4 +1,4 @@
-use crate::calibrate::{self, ALL_CHANNELS};
+use crate::mapping::{self, ALL_CHANNELS};
 use crate::config::{self, Config, FanCfg, Source};
 use crate::control::{Event, Fan, Group, FULL};
 use crate::ipmi::{self, Device, SensorInfo};
@@ -24,7 +24,7 @@ pub fn force_full(device: &str, channels: &[u8]) -> Result<(), String> {
     }
 }
 
-/// Fans from the config, or else from the saved calibration.
+/// Fans from the config, or else from the saved fan map.
 fn known_fans(cfg: &Config) -> Option<Vec<FanCfg>> {
     if cfg.fans.is_empty() {
         config::load_fans(&cfg.state_file)
@@ -148,7 +148,7 @@ pub fn run(a: &Args) -> Result<(), String> {
     sys::catch_signals();
     let _lock = if dry { None } else { Some(sys::lock().map_err(|e| e.to_string())?) };
     if !dry {
-        // Before calibration the channels are not known, so use all of them.
+        // Before mapping the channels are not known, so use all of them.
         let (device, ch) = (cfg.device.clone(), safe_channels(&cfg));
         let default = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -169,7 +169,7 @@ pub fn run(a: &Args) -> Result<(), String> {
 
 fn unnamed(channels: Vec<u8>) -> Vec<FanCfg> {
     let channels = channels.into_iter().map(|c| (c, Vec::new())).collect();
-    calibrate::Outcome { channels, silent_fans: Vec::new() }.fans()
+    mapping::Outcome { channels, silent_fans: Vec::new() }.fans()
 }
 
 /// Every channel that the BMC accepts. A rejected channel would cause write failures.
@@ -178,40 +178,40 @@ fn usable_channels(dev: &mut Device) -> Vec<FanCfg> {
     unnamed(if ok.is_empty() { ALL_CHANNELS.collect() } else { ok })
 }
 
-/// First start: calibrate, and save the result if it is complete.
-/// If calibration fails, every channel follows the curves.
+/// First start: map the fans, and save the result if it is complete.
+/// If mapping fails, every channel follows the curves.
 fn find_fans(cfg: &Config, dry: bool, dev: &mut Device, groups: &[Live]) -> Result<Vec<FanCfg>, String> {
     if dry {
-        println!("dry-run: no saved fan list; the daemon would calibrate now");
+        println!("dry-run: no saved fan list; the daemon would map the fans now");
         return Ok(unnamed(ALL_CHANNELS.collect()));
     }
-    println!("no saved fan list; calibrating");
-    // Calibration is longer than the start timeout.
+    println!("no saved fan list; mapping the fans");
+    // Mapping takes longer than the start timeout.
     sys::notify("READY=1");
-    let sensors = calibrate::fan_sensors(dev)?;
+    let sensors = mapping::fan_sensors(dev)?;
     let mut temps = Device::open(&cfg.device).map_err(|e| format!("{}: {e}", cfg.device))?;
     let channels: Vec<u8> = ALL_CHANNELS.collect();
-    let result = calibrate::calibrate(dev, &sensors, &channels, &mut || {
+    let result = mapping::map_channels(dev, &sensors, &channels, &mut || {
         std::thread::sleep(Duration::from_secs(1));
         sys::notify("WATCHDOG=1");
         groups.iter().flat_map(|g| &g.inputs).all(|(_, input)| {
-            read(input, &mut temps).is_ok_and(|t| t >= 1.0 && t < calibrate::ABORT_C)
+            read(input, &mut temps).is_ok_and(|t| t >= 1.0 && t < mapping::ABORT_C)
         })
     });
     match result {
         Ok(o) if o.complete() => {
             let fans = o.fans();
-            if let Err(e) = calibrate::save(&cfg.state_file, &fans) {
-                eprintln!("cannot save the calibration: {e}");
+            if let Err(e) = mapping::save(&cfg.state_file, &fans) {
+                eprintln!("cannot save the fan map: {e}");
             }
             Ok(fans)
         }
         Ok(_) => {
-            eprintln!("calibration is not complete; all channels follow the curves");
+            eprintln!("fan mapping is not complete; all channels follow the curves");
             Ok(usable_channels(dev))
         }
         Err(e) => {
-            eprintln!("calibration failed: {e}; all channels follow the curves");
+            eprintln!("fan mapping failed: {e}; all channels follow the curves");
             Ok(usable_channels(dev))
         }
     }
