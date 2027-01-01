@@ -142,12 +142,20 @@ fanctld stress --cpu 0 --disk /dev/nvme0n1         # disk reads only
 
 The tool has built-in default curves. `tune` improves them for your host:
 
-1. It measures the current curves under load.
-2. It holds 100%, 70%, 55%, 45% and 35% duty in turn. It stops at the first duty that does not hold the targets: CPU 75 C, DIMM 60 C.
-3. It makes curves from the lowest duty that holds the targets, and measures them under the same load.
-4. It prints a before and after report, and saves it to `/var/lib/fanctld/tune-report.txt`.
+1. It holds 100% with no load until the temperatures are level. This removes old heat.
+2. It holds 35% with no load until the temperatures are level. This gives the idle temperatures.
+3. It measures the current curves under load.
+4. It searches for the lowest duty, in steps of 5%, that holds the targets: CPU 75 C, DIMM 60 C.
+5. It makes new curves and tests them under the same load. If they fail, it adds 5% and tests again, at most 3 times.
+6. It prints a before and after report.
 
-A step ends when no temperature moves more than 1 C in 5 minutes, or after 15 minutes. `tune` does not change the config. Stop the service before you run it:
+A step can pass only when the temperatures are settled:
+
+- The trend over 3 minutes is less than 0.2 C each minute.
+- The temperatures stay below the targets if that trend continues for 5 minutes.
+- A step that is still moving after 15 minutes does not pass.
+
+`tune` writes `tune-report.txt` and `tune-samples.csv` to `/var/lib/fanctld`. It does not change the config. Start it with this command, which stops the service and starts it again afterwards:
 
 ```sh
 systemd-run --unit=fanctld-tune -p Conflicts=fanctld.service -p After=fanctld.service \
