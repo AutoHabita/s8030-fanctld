@@ -344,9 +344,11 @@ fn control_loop(cfg: &Config, dry: bool) -> Result<(), String> {
                 }
                 write_failures = 0;
             }
-            // Log each rise, and a fall only at each 10%, so that a slow ramp
-            // does not fill the journal.
-            if fan.last_written().is_none_or(|d| duty > d || duty / 10 != d / 10) {
+            // Log each rise. During a slow fall, log only each 10% step and the
+            // end, so that the ramp does not fill the journal.
+            let rest = duty == target.max(cfg.min_duty as f64).ceil() as u8;
+            let step = fan.last_written().is_none_or(|d| duty > d || duty / 10 != d / 10);
+            if step || (rest && logged[i] != Some(duty)) {
                 let key = (logged[i].replace(duty), duty, decider);
                 match changes.iter_mut().find(|c| c.0 == key) {
                     Some(c) => c.1.push(&f.name),

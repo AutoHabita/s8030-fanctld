@@ -46,7 +46,7 @@ Limits:
 
 ## Log
 
-The service writes to the system journal. Read it with `journalctl -u fanctld`. It writes one line when the fans speed up, and one line for each 10% when they slow down:
+The service writes to the system journal. Read it with `journalctl -u fanctld`. It writes one line when the fans speed up, When they slow down, it writes one line for each 10% step and one when they reach the new speed:
 
 ```
 fan duty=43 prev=42 reason=rise trigger=P0_UMC2_CH_D0 trigger_c=42.0 Tctl=35.1 P0_UMC2_CH_D0=42.0 fans=CPU_FAN,SYS_FAN_1
