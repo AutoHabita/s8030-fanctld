@@ -140,26 +140,78 @@ fanctld stress --cpu 0 --disk /dev/nvme0n1         # disk reads only
 
 ## Curve tuning
 
-The tool has built-in default curves. `tune` improves them for your host:
+The tool has built-in default curves. `tune` fits them to your host.
 
-1. It holds 100% with no load until the temperatures are level. This removes old heat.
-2. It holds 35% with no load until the temperatures are level. This gives the idle temperatures.
-3. It measures the current curves under load.
-4. It searches for the lowest duty, in steps of 5%, that holds the targets: CPU 75 C, DIMM 60 C.
-5. It makes new curves and tests them under the same load. If they fail, it adds 5% and tests again, at most 3 times.
-6. It prints a before and after report.
-7. It stops the load and holds 100% until the host is as cool as at the start.
-8. It writes the new curves to the config. The old file stays as `fanctld.toml.bak`.
+### Strategy
 
-The daemon and `sensors` show a warning while a group still uses the default curve.
+Keep the load fully on and decrease the fan duty. Find the lowest duty at which the temperatures still become level below the targets.
 
-To save time, `tune` fits the heating curve and forecasts the final temperature:
+| Target | Limit |
+|---|---|
+| CPU | 75 C |
+| DIMM | 60 C |
+
+The load is CPU arithmetic and, with `--mem`, memory traffic. Without `--disk`, it does not use a disk. It does not use a GPU.
+
+| Step | Load | Fans | Purpose |
+|---|---|---|---|
+| 1. Cool down | off | 100% | Start from a cold state |
+| 2. Idle | off | 35% | Measure the idle temperatures |
+| 3. Current curves | on | follow the curves | Get the "before" result |
+| 4. Search | on | one fixed duty at a time | Find the lowest duty that holds the targets |
+| 5. Proof | on | follow the new curves | Make sure that the new curves hold the targets |
+| 6. Cool down and apply | off | 100% | Write the new curves to the config |
+
+### Search
+
+The result of step 3 is the first result of the search. The search then selects each new duty from the earlier results:
+
+1. With results on one side only, it tries the middle of the range that remains.
+2. With one pass and one failure, it estimates the duty that gives the target.
+3. It stops when it knows the lowest duty to within 5%.
+
+Example with illustrative numbers:
+
+| Duty | DIMM temperature | Result |
+|---|---|---|
+| 66% (current curves) | 58 C | pass |
+| 50% | 63 C | fail |
+| 60% | 59.5 C | pass |
+| 55% | 61 C | fail |
+
+The answer is 60%.
+
+### New curves
+
+Each group gets a curve with three points. For the DIMM group in the example:
+
+| Point | Temperature | Duty |
+|---|---|---|
+| Start | a little above idle | 35% |
+| Full load | 59.5 C, where the temperature became level | 60% |
+| Limit | 70 C | 100% |
+
+The CPU curve uses the CPU temperatures, and its limit is 80 C.
+
+If the new curves fail the proof, `tune` adds 5% duty and tests again, at most 3 times.
+
+### Time
+
+`tune` forecasts the final temperature from the heating curve, so that it does not wait for each step to become level:
 
 - A step can end when the temperatures are level, or when the forecast stays within 1 C for 1 minute.
 - A forecast decides only if it is 1 C or more below the target, or more than 1 C above it.
 - A search step ends early if it clearly cannot pass.
-- The test of the new curves uses no forecast. It waits for level temperatures.
-- A step that reaches 15 minutes without either does not pass.
+- The proof uses no forecast. It waits for level temperatures.
+- A step that reaches 15 minutes without a result does not pass.
+
+### Limits of the method
+
+- `tune` measures idle and full load only. The duties between these points are straight lines, not measurements.
+- A heavier load than the test, or warmer room air, gives higher temperatures. The curves then ask for more duty, up to 100%.
+- All fans get the same duty during the test.
+
+### Run it
 
 `tune` writes `tune-report.txt` and `tune-samples.csv` to `/var/lib/fanctld`. If a test fails or there are memory errors, it does not change the config. Start it with this command, which stops the service and starts it again afterwards:
 
