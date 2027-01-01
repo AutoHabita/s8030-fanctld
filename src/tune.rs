@@ -27,6 +27,8 @@ const MAX_STEP_SECS: u64 = 900;
 const SETTLED_SLOPE: f64 = 0.2 / 60.0;
 /// A pass must still hold if the present trend goes on for this long.
 const LOOK_AHEAD_SECS: f64 = 300.0;
+/// A group this close to its target needs the airflow, so it gets a new curve.
+const NEAR_TARGET_C: f64 = 5.0;
 const TICK: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
@@ -262,6 +264,30 @@ pub fn propose(idle: f64, hold: f64, duty: u8, floor: u8, limit: Limits) -> Vec<
     points
 }
 
+/// Only the groups that need the airflow get a new curve: those near their
+/// target, and always the nearest one. The others keep their curve, so that a
+/// cool part does not ask for the duty that a warm part needs.
+fn new_curves(
+    idle: &[f64],
+    hold: &[f64],
+    duty: u8,
+    floor: u8,
+    limits: &[Limits],
+    old: &[Vec<(f64, u8)>],
+) -> Vec<Vec<(f64, u8)>> {
+    let room = |i: usize| limits[i].target - hold[i];
+    let least = (0..hold.len()).map(room).fold(f64::MAX, f64::min);
+    (0..hold.len())
+        .map(|i| {
+            if room(i) <= least.max(NEAR_TARGET_C) {
+                propose(idle[i], hold[i], duty, floor, limits[i])
+            } else {
+                old[i].clone()
+            }
+        })
+        .collect()
+}
+
 #[derive(Clone)]
 struct Measure {
     duty: u8,
@@ -367,6 +393,12 @@ impl Rig {
     fn step(&mut self, mode: Mode, rule: Rule) -> Result<Measure, String> {
         self.cool_down()?;
         self.step += 1;
+        // With curves, the duty follows the temperature. A forecast assumes a
+        // steady duty, so only a level temperature can end the step.
+        let rule = match mode {
+            Mode::Curves(_) => Rule::Strict,
+            Mode::Fixed(_) => rule,
+        };
         let mut control: Vec<Group> = match &mode {
             Mode::Fixed(_) => Vec::new(),
             Mode::Curves(c) => c
@@ -503,7 +535,8 @@ fn report(rig: &Rig, idle: &[f64], before: &Measure, after: &Measure, old: &[Vec
         let d = c.iter().zip(idle).map(|(p, t)| curve(p, *t)).fold(0.0, f64::max);
         format!("{:.0}%", d.max(rig.floor as f64))
     };
-    row("duty at idle", idle_duty(old), idle_duty(new));
+    row("duty, test idle", idle_duty(old), idle_duty(new));
+    let _ = writeln!(r, "Test idle (soon after full speed): {}. A busy host is warmer.", rig.show(idle));
     let _ = writeln!(r, "\nCurves [C, duty %]:");
     for (i, g) in rig.groups.iter().enumerate() {
         let list = |c: &[(f64, u8)]| c.iter().map(|p| format!("[{}, {}]", p.0, p.1)).collect::<Vec<_>>().join(", ");
@@ -631,14 +664,15 @@ type Tuned = (String, Vec<Vec<(f64, u8)>>);
 
 fn tune(rig: &mut Rig, idle: &Measure, old: &[Vec<(f64, u8)>]) -> Result<Tuned, String> {
     println!("[3/5] current curves under load");
-    let before = rig.step(Mode::Curves(old), Rule::Forecast)?;
+    let before = rig.step(Mode::Curves(old), Rule::Strict)?;
 
     println!("[4/5] search for the lowest duty that holds the targets");
-    // The current curves are the first result of the search.
+    // The current curves are the first result of the search, if they came to
+    // rest. If not, their last duty says nothing.
     let (mut failed, mut best) = (None::<Measure>, None::<Measure>);
     if rig.holds_targets(&before) {
         best = Some(before.clone());
-    } else {
+    } else if before.end == End::Settled {
         failed = Some(before.clone());
     }
     let guess = before.duty.div_ceil(GRID) * GRID;
@@ -664,9 +698,7 @@ fn tune(rig: &mut Rig, idle: &Measure, old: &[Vec<(f64, u8)>]) -> Result<Tuned, 
     // If the curves fail the test, ask for more duty at the same temperature.
     let mut duty = best.duty;
     for attempt in 1..=3 {
-        let new: Vec<_> = (0..idle.temps.len())
-            .map(|i| propose(idle.temps[i], best.temps[i], duty, rig.floor, rig.limits[i]))
-            .collect();
+        let new = new_curves(&idle.temps, &best.temps, duty, rig.floor, &rig.limits, old);
         let after = rig.step(Mode::Curves(&new), Rule::Strict)?;
         if rig.holds_targets(&after) {
             let mut text = report(rig, &idle.temps, &before, &after, old, &new);
@@ -695,6 +727,19 @@ mod tests {
     fn proposed_curve_passes_through_the_resting_point() {
         let c = propose(37.0, 51.4, 55, 35, DIMM);
         assert_eq!(c, [(40.0, 35), (52.0, 55), (70.0, 100)]);
+    }
+
+    #[test]
+    fn a_cool_group_keeps_its_curve() {
+        let cpu = Limits { target: 75.0, stop: 80.0 };
+        let old = vec![vec![(50.0, 40), (80.0, 100)], vec![(45.0, 40), (70.0, 100)]];
+        let new = new_curves(&[30.0, 36.0], &[57.0, 59.0], 65, 35, &[cpu, DIMM], &old);
+        assert_eq!(new[0], old[0]);
+        assert_eq!(new[1], [(39.0, 35), (59.0, 65), (70.0, 100)]);
+        // Far from both targets, the nearest group still gets a curve.
+        let new = new_curves(&[30.0, 36.0], &[40.0, 45.0], 35, 35, &[cpu, DIMM], &old);
+        assert_eq!(new[0], old[0]);
+        assert_ne!(new[1], old[1]);
     }
 
     #[test]

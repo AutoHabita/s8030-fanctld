@@ -165,12 +165,11 @@ pub fn summary(groups: &[Live], dev: &mut Device) -> String {
     groups.iter().map(|g| part(g, dev)).collect::<Vec<_>>().join("  ")
 }
 
+/// Tuning leaves the curve of a cool group as it is. So warn only if no group
+/// has a tuned or edited curve.
 fn warn_default_curves(cfg: &Config) {
-    for g in cfg.groups.iter().filter(|g| g.uses_default_curve()) {
-        eprintln!(
-            "WARNING: group {} still uses the default curve. Run \"fanctld tune\" to fit it to this host.",
-            g.name
-        );
+    if cfg.groups.iter().all(|g| g.uses_default_curve()) {
+        eprintln!("WARNING: all groups still use the default curves. Run \"fanctld tune\" to fit them to this host.");
     }
 }
 
