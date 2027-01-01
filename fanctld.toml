@@ -1,0 +1,39 @@
+# fanctld configuration. Curve points are [temperature C, duty %].
+min_duty = 35                # cannot be less than 35
+hysteresis_c = 3
+ramp_down_pct_per_sec = 1    # speed increases are immediate
+reassert_secs = 60
+max_failures = 3             # bad reads in sequence before all fans go to 100%
+
+[[group]]
+name = "cpu"
+source = "k10temp"
+poll_secs = 2
+max_valid_c = 110
+curve = [[50, 40], [65, 60], [75, 80], [80, 100]]
+
+[[group]]
+name = "dimm"
+source = "ipmi"
+sensors = ["P0_UMC3_CH_C0", "P0_UMC2_CH_D0", "P0_UMC5_CH_G0", "P0_UMC4_CH_H0"]
+poll_secs = 5
+max_valid_c = 105
+curve = [[45, 40], [55, 60], [65, 80], [70, 100]]
+
+# One entry for each PWM channel. A fan with no "groups" follows all groups.
+# Channel numbers other than 0 are not confirmed. Run "fanctld calibrate".
+[[fan]]
+name = "CPU_FAN"
+channel = 0
+[[fan]]
+name = "SYS_FAN_1"
+channel = 1
+[[fan]]
+name = "SYS_FAN_2"
+channel = 2
+[[fan]]
+name = "SYS_FAN_3"
+channel = 3
+[[fan]]
+name = "SYS_FAN_4"
+channel = 4

@@ -1,0 +1,22 @@
+[Unit]
+Description=Fan control daemon (Tyan BMC)
+After=systemd-modules-load.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/usr/local/sbin/fanctld run
+# Runs after a stop, a crash, a watchdog timeout and SIGKILL.
+ExecStopPost=/usr/local/sbin/fanctld max
+WatchdogSec=30
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ReadWritePaths=/run
+
+[Install]
+WantedBy=multi-user.target
