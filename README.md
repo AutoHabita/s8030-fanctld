@@ -114,12 +114,28 @@ The result is one static binary.
 fanctld sensors              # read the sensors and fans, change nothing
 fanctld run --dry-run        # show the duties, write nothing
 fanctld map                  # find the fans on each PWM channel and save them
+fanctld stress               # load the host for tests
 fanctld max                  # set all fans to 100%
 ```
 
 Each command accepts `--config PATH`. The default is `/etc/fanctld.toml`.
 
 `map` changes the fan speeds and does not ask for confirmation. Each tested channel stays at 100% after the test.
+
+## Load test
+
+`stress` makes heat without other tools. It stops at a CPU temperature of 80 C or a DIMM temperature of 70 C.
+
+```sh
+fanctld stress --secs 600                          # all CPU threads
+fanctld stress --cpu 40 --mem 32                   # CPU and 32 GiB of memory
+fanctld stress --cpu 0 --disk /dev/nvme0n1         # disk reads only
+```
+
+- Memory load also checks the data and reports errors. It is not a full memory test.
+- Disk load never writes, because writes wear out an SSD. It opens a drive or an existing file read-only.
+- An SSD can return empty areas without a flash read, so those areas make less heat.
+- The command leaves at least 4 GiB of memory free.
 
 ## Install
 

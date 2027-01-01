@@ -3,6 +3,7 @@ mod control;
 mod daemon;
 mod ipmi;
 mod mapping;
+mod stress;
 mod sys;
 
 const USAGE: &str = "usage: fanctld <command> [--config PATH]
@@ -10,12 +11,15 @@ const USAGE: &str = "usage: fanctld <command> [--config PATH]
   sensors                    read the configured sensors and fans (read-only)
   map [--dry-run] [--channels 0,1,2]
                              find the fans on each PWM channel and save them
+  stress [--cpu N] [--mem GIB] [--disk PATH] [--secs N]
+                             load the host; stops if it gets too hot
   max                        set all fans to 100%";
 
 pub struct Args {
     pub config: String,
     pub dry_run: bool,
     pub channels: Vec<u8>,
+    pub load: stress::Load,
 }
 
 fn parse_args() -> Result<(String, Args), String> {
@@ -25,6 +29,7 @@ fn parse_args() -> Result<(String, Args), String> {
         config: config::DEFAULT_PATH.into(),
         dry_run: false,
         channels: mapping::ALL_CHANNELS.collect(),
+        load: Default::default(),
     };
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -37,6 +42,19 @@ fn parse_args() -> Result<(String, Args), String> {
                     .map(|c| c.parse().map_err(|_| format!("bad channel: {c}")))
                     .collect::<Result<_, _>>()?;
             }
+            "--cpu" | "--mem" | "--disk" | "--secs" if cmd == "stress" => {
+                let v = it.next().ok_or_else(|| format!("{arg} needs a value"))?;
+                let number = || match v.parse::<u64>() {
+                    Ok(n) if n <= 100_000 => Ok(n),
+                    _ => Err(format!("{arg}: bad number: {v}")),
+                };
+                match arg.as_str() {
+                    "--cpu" => a.load.cpu = Some(number()?.min(1024) as usize),
+                    "--mem" => a.load.mem_gib = number()?,
+                    "--secs" => a.load.secs = number()?,
+                    _ => a.load.disk = Some(v),
+                }
+            }
             _ => return Err(format!("bad argument: {arg}\n{USAGE}")),
         }
     }
@@ -48,6 +66,7 @@ fn main() {
         "run" => daemon::run(&a),
         "sensors" => daemon::show_sensors(&a),
         "map" => mapping::run(&a),
+        "stress" => stress::run(&a),
         "max" => daemon::max(&a),
         _ => Err(USAGE.into()),
     });

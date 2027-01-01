@@ -128,6 +128,26 @@ pub fn temps_safe(groups: &[Live], dev: &mut Device) -> bool {
     })
 }
 
+/// Like `temps_safe`, with one limit for the CPU and one for the DIMMs.
+pub fn temps_below(groups: &[Live], dev: &mut Device, cpu: f64, dimm: f64) -> bool {
+    groups.iter().flat_map(|g| &g.inputs).all(|(_, input)| {
+        let max = match input {
+            Input::Hwmon(_) => cpu,
+            Input::Ipmi(_) => dimm,
+        };
+        read(input, dev).is_ok_and(|t| t >= 1.0 && t < max)
+    })
+}
+
+/// The hottest reading of each group, for one line of output.
+pub fn summary(groups: &[Live], dev: &mut Device) -> String {
+    let part = |g: &Live, dev: &mut Device| {
+        let t = g.inputs.iter().filter_map(|(_, i)| read(i, dev).ok()).fold(f64::NAN, f64::max);
+        format!("{} {t:.0} C", g.name)
+    };
+    groups.iter().map(|g| part(g, dev)).collect::<Vec<_>>().join("  ")
+}
+
 pub fn show_sensors(a: &Args) -> Result<(), String> {
     let cfg = Config::load(&a.config)?;
     let mut dev = Device::open(&cfg.device).map_err(|e| format!("{}: {e}", cfg.device))?;
