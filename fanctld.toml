@@ -3,7 +3,7 @@ min_duty = 35                # cannot be less than 35
 hysteresis_c = 3
 ramp_down_pct_per_sec = 1    # speed increases are immediate
 reassert_secs = 60
-max_failures = 3             # bad reads in sequence before all fans go to 100%
+max_failures = 3             # bad reads in sequence before all fans go to 100% (DIMMs: at least 25 s)
 
 [[group]]
 name = "cpu"

@@ -89,7 +89,9 @@ To map the fans again, stop the service and run `fanctld map`.
 ## Safety
 
 - A reading that is 0 C, missing or out of range is a failure.
-- After 3 failures in sequence on one sensor, all fans go to 100%.
+- After 3 failures in sequence on the CPU sensor, all fans go to 100%.
+- A DIMM sensor must fail for 25 s, because the BMC sometimes has no reading for some seconds.
+- `stress` and `map` keep the last good value. They stop if a sensor has no reading for 20 s.
 - The daemon sets all fans to 100% when it stops or panics.
 - The systemd unit has a watchdog. It also runs `fanctld max` after a crash or `SIGKILL`.
 
