@@ -1,12 +1,16 @@
 use crate::mapping::{self, ALL_CHANNELS};
 use crate::config::{self, Config, FanCfg, Source};
 use crate::control::{log_line, Event, Fan, Group, FULL};
+use crate::guard::Guard;
 use crate::ipmi::{self, Device, SensorInfo};
 use crate::{sys, Args};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const MAX_WRITE_FAILURES: u32 = 5;
+/// The BMC sometimes has no reading for a DIMM for up to 15 s. So a DIMM sensor
+/// has failed only after it gave no reading for this long.
+const IPMI_LOST_SECS: u64 = 25;
 
 /// Best effort: set every channel to full speed on a new file handle.
 pub fn force_full(device: &str, channels: &[u8]) -> Result<(), String> {
@@ -92,13 +96,16 @@ pub fn setup(cfg: &Config, dev: &mut Device) -> Result<Vec<Live>, String> {
                 })
                 .collect::<Result<_, String>>()?,
         };
-        let state = Group::new(
+        let mut state = Group::new(
             g.curve.clone(),
             inputs.len(),
             (1.0, g.max_valid_c),
             cfg.max_failures,
             cfg.hysteresis_c,
         );
+        if g.source == Source::Ipmi {
+            state.fail_after(IPMI_LOST_SECS.div_ceil(g.poll_secs.max(1)) as u32);
+        }
         live.push(Live {
             name: g.name.clone(),
             poll: Duration::from_secs(g.poll_secs),
@@ -121,22 +128,38 @@ fn read(input: &Input, dev: &mut Device) -> Result<f64, String> {
     }
 }
 
-/// True if every CPU and DIMM sensor reads, and is below the mapping limit.
-pub fn temps_safe(groups: &[Live], dev: &mut Device) -> bool {
-    groups.iter().flat_map(|g| &g.inputs).all(|(_, input)| {
-        read(input, dev).is_ok_and(|t| t >= 1.0 && t < mapping::ABORT_C)
-    })
+/// Watches all sensors of all groups. `limit` gives the stop temperature for the
+/// CPU and for the DIMMs.
+pub struct Watch {
+    guard: Guard,
 }
 
-/// Like `temps_safe`, with one limit for the CPU and one for the DIMMs.
-pub fn temps_below(groups: &[Live], dev: &mut Device, cpu: f64, dimm: f64) -> bool {
-    groups.iter().flat_map(|g| &g.inputs).all(|(_, input)| {
-        let max = match input {
-            Input::Hwmon(_) => cpu,
-            Input::Ipmi(_) => dimm,
-        };
-        read(input, dev).is_ok_and(|t| t >= 1.0 && t < max)
-    })
+impl Watch {
+    pub fn new(groups: &[Live], cfg: &Config, cpu: f64, dimm: f64) -> Watch {
+        let mut sensors = Vec::new();
+        for (i, (g, c)) in groups.iter().zip(&cfg.groups).enumerate() {
+            for (name, input) in &g.inputs {
+                let limit = match input {
+                    Input::Hwmon(_) => cpu,
+                    Input::Ipmi(_) => dimm,
+                };
+                sensors.push((name.clone(), i, limit, c.max_valid_c));
+            }
+        }
+        Watch { guard: Guard::new(sensors, Instant::now()) }
+    }
+
+    /// Read every sensor. Returns the reason to stop, if there is one.
+    pub fn check(&mut self, groups: &[Live], dev: &mut Device) -> Option<String> {
+        let readings: Vec<Option<f64>> =
+            groups.iter().flat_map(|g| &g.inputs).map(|(_, i)| read(i, dev).ok()).collect();
+        self.guard.record(&readings, Instant::now())
+    }
+
+    /// Hottest last good value of each group.
+    pub fn temps(&self) -> Option<Vec<f64>> {
+        self.guard.temps()
+    }
 }
 
 /// The hottest reading of each group, for one line of output.
@@ -218,10 +241,11 @@ fn find_fans(cfg: &Config, dry: bool, dev: &mut Device, groups: &[Live]) -> Resu
     let sensors = mapping::fan_sensors(dev)?;
     let mut temps = Device::open(&cfg.device).map_err(|e| format!("{}: {e}", cfg.device))?;
     let channels: Vec<u8> = ALL_CHANNELS.collect();
+    let mut watch = Watch::new(groups, cfg, mapping::ABORT_C, mapping::ABORT_C);
     let result = mapping::map_channels(dev, &sensors, &channels, &mut || {
         std::thread::sleep(Duration::from_secs(1));
         sys::notify("WATCHDOG=1");
-        temps_safe(groups, &mut temps)
+        watch.check(groups, &mut temps).map(|why| eprintln!("map: {why}")).is_none()
     });
     match result {
         Ok(o) if o.complete() => {

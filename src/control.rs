@@ -70,6 +70,8 @@ pub struct Group {
     min_valid: f64,
     max_valid: f64,
     max_failures: u32,
+    /// Failures in sequence before a sensor has failed.
+    fail_after: u32,
     hysteresis: f64,
     sensors: Vec<Sensor>,
     held: Option<f64>,
@@ -88,10 +90,17 @@ impl Group {
             min_valid: valid.0,
             max_valid: valid.1,
             max_failures,
+            fail_after: max_failures,
             hysteresis,
             sensors: vec![Sensor::default(); sensors],
             held: None,
         }
+    }
+
+    /// Wait for at least this many failures in sequence. A recovery still needs
+    /// `max_failures` good readings.
+    pub fn fail_after(&mut self, failures: u32) {
+        self.fail_after = self.max_failures.max(failures);
     }
 
     /// Record one reading. `None` means that the read failed.
@@ -112,7 +121,7 @@ impl Group {
             None => {
                 s.good_streak = 0;
                 s.failures = s.failures.saturating_add(1);
-                if !s.failed && s.failures >= limit {
+                if !s.failed && s.failures >= self.fail_after {
                     s.failed = true;
                     return Event::Failed;
                 }
@@ -213,6 +222,17 @@ mod tests {
 
     const DIMM: &[(f64, u8)] = &[(45.0, 40), (55.0, 60), (65.0, 80), (70.0, 100)];
     const CPU: &[(f64, u8)] = &[(50.0, 40), (65.0, 60), (75.0, 80), (80.0, 100)];
+
+    #[test]
+    fn a_longer_wait_before_failure_keeps_the_short_recovery() {
+        let mut g = group(1);
+        g.fail_after(5);
+        g.record(0, Some(50.0));
+        assert!((0..4).all(|_| g.record(0, None) == Event::None));
+        assert_eq!(g.record(0, None), Event::Failed);
+        assert!((0..2).all(|_| g.record(0, Some(50.0)) == Event::None));
+        assert_eq!(g.record(0, Some(50.0)), Event::Recovered);
+    }
 
     #[test]
     fn the_hottest_or_failed_sensor_is_the_trigger() {

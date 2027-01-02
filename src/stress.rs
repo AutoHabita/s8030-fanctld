@@ -13,8 +13,6 @@ use std::time::{Duration, Instant};
 const GIB: u64 = 1 << 30;
 const CPU_STOP_C: f64 = 80.0;
 const DIMM_STOP_C: f64 = 70.0;
-/// Bad temperature checks in sequence before the load stops.
-const BAD_LIMIT: u32 = 3;
 /// Memory that the load leaves free.
 const RESERVE: u64 = 4 * GIB;
 const MEM_THREADS: usize = 8;
@@ -200,21 +198,19 @@ pub fn run(a: &Args) -> Result<(), String> {
     sys::catch_signals();
     let mut dev = Device::open(&cfg.device).map_err(|e| format!("{}: {e}", cfg.device))?;
     let groups = daemon::setup(&cfg, &mut dev)?;
-    if !daemon::temps_below(&groups, &mut dev, CPU_STOP_C, DIMM_STOP_C) {
+    let mut watch = daemon::Watch::new(&groups, &cfg, CPU_STOP_C, DIMM_STOP_C);
+    watch.check(&groups, &mut dev);
+    if !watch.temps().is_some_and(|t| t.iter().all(|t| *t < DIMM_STOP_C)) {
         return Err("a temperature is already too high or cannot be read".into());
     }
     println!("stress: {} s. Ctrl-C stops it.", load.secs);
     let (result, errors) = with_load(load, || {
         let start = Instant::now();
-        let (mut bad, mut ticks) = (0, 0);
+        let mut ticks = 0;
         while start.elapsed().as_secs() < load.secs && !sys::stopping() {
             std::thread::sleep(Duration::from_secs(1));
-            let ok = daemon::temps_below(&groups, &mut dev, CPU_STOP_C, DIMM_STOP_C);
-            bad = if ok { 0 } else { bad + 1 };
-            if bad >= BAD_LIMIT {
-                return Err(format!(
-                    "stopped: CPU above {CPU_STOP_C} C, DIMM above {DIMM_STOP_C} C, or no reading"
-                ));
+            if let Some(why) = watch.check(&groups, &mut dev) {
+                return Err(format!("stopped: {why}"));
             }
             ticks += 1;
             if ticks % 10 == 0 {
