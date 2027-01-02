@@ -23,6 +23,86 @@ Keep the host cool and quiet. There are two steps:
 1. **Fan mapping.** Find which PWM channel drives which fan. The tool does this automatically.
 2. **Curve tuning.** Find the lowest duty that holds the temperatures under a real load. Automatic tuning is under development. The curves in `fanctld.toml` are starting values.
 
+## Default fan curves
+
+These are the starting curves in `fanctld.toml`. They are not tuned for every host.
+
+```mermaid
+xychart-beta
+    title "Default fan curves"
+    x-axis "Temperature (C)" [40, 45, 50, 55, 60, 65, 70, 75, 80]
+    y-axis "Fan duty (%)" 0 --> 100
+    line "CPU" [40, 40, 40, 46.7, 53.3, 60, 70, 80, 100]
+    line "DIMM" [40, 40, 50, 60, 70, 80, 100, 100, 100]
+```
+
+The exact curve points are:
+
+- CPU: 50 C/40%, 65 C/60%, 75 C/80%, 80 C/100%.
+- DIMM: 45 C/40%, 55 C/60%, 65 C/80%, 70 C/100%.
+
+The CPU slope increases after 65 C and again after 75 C. The DIMM slope increases after 65 C.
+
+Between points, the duty rises in a straight line. For example, a DIMM temperature of 50 C gives 50% duty. The hottest DIMM counts. By default, each fan gets the higher of the CPU and DIMM duties.
+
+The minimum allowed duty is 35%, but these curves never request less than 40%.
+
+### Observed during a 30-minute LLM workload
+
+The chart below aligns all five temperature readings with the curve requests and the commanded duty at each of the 21 log entries from 22:00:45 to 22:33:48 on Jan 1. Entries are evenly spaced even when the time between them varies.
+
+```mermaid
+---
+config:
+  xyChart:
+    width: 920
+    height: 395
+    xAxis:
+      labelFontSize: 10
+  themeVariables:
+    xyChart:
+      plotColorPalette: '#b7d7eb, #a13e29, #7358a3, #2166ac, #258266, #8c6413, #ad176a, #343e51'
+---
+xychart-beta
+    title "Sensor temperatures and fan duty at each logged change"
+    x-axis "Log entry time (22:mm:ss)" ["00:45", "01:10", "01:35", "02:10", "02:50", "03:35", "04:35", "05:50", "07:15", "09:10", "21:16", "22:26", "23:21", "26:36", "27:51", "29:34", "29:36", "30:30", "32:06", "32:10", "33:48"]
+    y-axis "Temperature (°C) or duty (% PWM)" 30 --> 70
+    bar "Logged PWM command" [42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64, 66, 60, 62, 58, 56, 50, 49, 44, 40]
+    line "Tctl" [49.1, 50.1, 50.5, 49.2, 52.4, 51.1, 52.4, 54.2, 54.6, 54.2, 53.5, 54.1, 54.1, 40.1, 51.2, 39.6, 39.4, 36.9, 34.4, 34.2, 33.6]
+    line "DIMM C0" [44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 55, 52, 53, 51, 51, 48, 45, 45, 43]
+    line "DIMM D0" [46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 55, 56, 53, 53, 50, 47, 47, 44]
+    line "DIMM G0" [45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 55, 54, 51, 52, 50, 50, 47, 45, 45, 43]
+    line "DIMM H0" [44, 45, 46, 47, 49, 49, 51, 52, 53, 53, 54, 54, 53, 50, 51, 49, 49, 46, 44, 44, 42]
+    line "Default CPU curve request" [40, 40.1, 40.7, 40, 43.2, 41.5, 43.2, 45.6, 46.1, 45.6, 44.7, 45.5, 45.5, 40, 41.6, 40, 40, 40, 40, 40, 40]
+    line "Default DIMM curve request" [42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64, 66, 60, 62, 56, 56, 50, 44, 44, 40]
+```
+
+The temperature lines are red for `Tctl`, purple for C0, blue for D0, green for G0, and ochre for H0. The logged triggering temperature follows D0 through 22:32:10, then switches to `Tctl` (33.6 °C) at 22:33:48.
+
+The magenta line shows the default CPU curve evaluated at `Tctl`. The dark gray line shows the default DIMM curve evaluated at the hottest DIMM reading. The DIMM request was at least as high as the CPU request at every logged event, so it also shows the combined target before hysteresis and ramp-down. The light blue bars show the PWM command recorded by the daemon. At 22:32:06, the curves requested 44% and the daemon logged 49%. By 22:32:10 it had reached 44%.
+
+## How the fan duty is chosen
+
+`fanctld` creates one duty request for each sensor group.
+
+1. Read the sensors.
+2. Use the hottest valid reading in each group. The DIMM group uses the hottest of its four DIMMs.
+3. Apply the group's curve. Use linear interpolation between points.
+4. Choose the highest request for each fan. The default fan configuration uses both groups.
+5. Apply the minimum duty and the rise and fall rules.
+
+Set `groups` in a `[[fan]]` entry to limit the groups for that fan. Omit it to use all groups.
+
+For example, suppose the CPU is 48.4 C and the hottest DIMM is 46 C.
+
+- The CPU is below 50 C, so the CPU request is 40%.
+- The DIMM curve gives `40 + 20 × (46 - 45) / (55 - 45) = 42%`.
+- The DIMM request is higher. The target for each fan is 42%.
+
+A rise in duty happens immediately. With the default configuration, a fall happens by 1 percentage point each second. For example, a fall from 50% to 40% passes through 49%, 48%, and so on. The 3 C hysteresis can hold the current request during a small temperature drop.
+
+The log's `trigger` field names the sensor in the deciding group. The `fans` field lists the fans that received the same duty change. Fan RPM can differ even when the duty percentage is the same.
+
 ## Fan channels
 
 Fan mapping on the target board gave this result:
@@ -44,18 +124,16 @@ Fan mapping finds which fans each PWM channel drives. It changes one channel at 
 If the config has no `[[fan]]` entries and there is no saved result, the daemon maps the fans at first start. This takes approximately 160 s.
 
 ```mermaid
-flowchart TD
-    start(["Start"]) --> all["Set all channels 0 to 7 to 100%.<br/>Skip each channel that the BMC rejects."]
-    all --> high["Wait 10 s. Read all fan speeds."]
-    high --> low["Set one channel to 40%.<br/>Wait 10 s. Read all fan speeds."]
-    low --> restore["Set the channel back to 100%."]
-    restore --> match["Record each fan that slowed by more than<br/>150 RPM and more than 15%."]
-    match --> more{"More channels?"}
-    more -- Yes --> high
-    more -- No --> complete{"Did each fan respond<br/>to a channel?"}
-    complete -- Yes --> save["Save the result to<br/>/var/lib/fanctld/fans.toml"]
-    complete -- No --> nosave["Save nothing."]
+flowchart LR
+    A["100% all channels<br/>Wait 10 s, read RPMs"] --> B["Each channel:<br/>40%, wait, read RPMs, restore 100%"]
+    B --> C{"More channels?"}
+    C -- Yes --> B
+    C -- No --> D{"All fans mapped?"}
+    D -- Yes --> E["Save fans.toml"]
+    D -- No --> F["Save nothing"]
 ```
+
+Each test waits 10 s. A fan is mapped when its speed drops by more than 150 RPM and 15%. The result is saved to `/var/lib/fanctld/fans.toml`.
 
 Example from the target board, for channel 2:
 
